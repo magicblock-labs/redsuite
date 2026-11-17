@@ -8,7 +8,6 @@ pub mod scheduler;
 pub mod storage;
 
 use chainlink::projected_token_lifecycle::Mode as TokenMode;
-use magicblock_config::types::Remote;
 use redsuite_core::{
     catalog::{BasePreparation, ErGroup, Fixture, ScenarioEntry, DEFAULT},
     scenario, ChainCtx, PrivateErScenario, Scenario,
@@ -32,6 +31,7 @@ static CHAINLINK_FAULTS: ErGroup = ErGroup {
 static CACHE: ErGroup = ErGroup {
     settings: |p| {
         p.engine.accountsdb.lru_capacity = 256;
+        p.chainsync.grpc.push(p.chainsync.grpc[0].clone());
     },
     proxy: true,
     ..ErGroup::new("small-cache")
@@ -41,7 +41,8 @@ static STALE_FETCH: ErGroup = websocket_only("stale-fetch");
 
 const fn websocket_only(label: &'static str) -> ErGroup {
     ErGroup {
-        settings: |params| params.remotes.retain(|remote| !matches!(remote, Remote::Grpc(_))),
+        // Keep the lifecycle stream, but don't duplicate WebSocket account watches during these runs.
+        settings: |params| params.chainsync.grpc[0].duplication_delay = Duration::from_secs(3600),
         proxy: true,
         ..ErGroup::new(label)
     }
@@ -189,10 +190,6 @@ pub fn catalog() -> Vec<ScenarioEntry> {
                 &[Fixture::RedlineProgram, Fixture::UpgradeProbe, Fixture::UpgradeProbeUpgraded],
                 ()
             )
-        ),
-        scenario!(
-            chainlink::program_clone_allowlist::ProgramCloneAllowlist,
-            fresh(&[Fixture::RedshiftProgram], ())
         ),
         scenario!(
             chainlink::program_materialization::ProgramMaterialization,

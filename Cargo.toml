@@ -55,7 +55,7 @@ serde_with = { version = "3", default-features = false, features = ["macros"] }
 thiserror = "2"
 derive_more = { version = "2", default-features = false, features = ["display"] }
 toml = "0.8"
-magicblock-config = { git = "https://github.com/magicblock-labs/magicblock-validator.git", rev = "0950b7c32ed8540d504fbfd0971269107a6c9f69" }
+magicblock-config = { git = "https://github.com/magicblock-labs/magicblock-validator.git", rev = "40142eca74a4d9bff30025791bbad66e31a5e460" }
 json = { package = "sonic-rs", version = "0.5" }
 rand = "0.8"
 base64 = "0.22"
@@ -79,7 +79,7 @@ signer = { package = "solana-signer", version = "4.0.0" }
 sdk-ids = { package = "solana-sdk-ids", version = "3.1.0" }
 solana-program-error = "3.0.1"
 dlp-api = { package = "magicblock-delegation-program-api", version = "4.0.1", default-features = false }
-magic-api = { package = "magicblock-magic-program-api", git = "https://github.com/magicblock-labs/magicblock-validator.git", rev = "0950b7c32ed8540d504fbfd0971269107a6c9f69", default-features = false }
+magic-api = { package = "magicblock-magic-program-api", git = "https://github.com/magicblock-labs/magicblock-validator.git", rev = "40142eca74a4d9bff30025791bbad66e31a5e460", default-features = false }
 solana-rpc-client-types = { version = "=4.5.0", features = ["agave-unstable-api"] }
 solana-account-decoder-client-types = { version = "=4.5.0", features = ["agave-unstable-api"] }
 solana-transaction-status-client-types = { version = "=4.5.0", features = ["agave-unstable-api"] }
@@ -95,6 +95,8 @@ solana-program = "=5.1.0"
 # The Engine ledger decoder uses the fork's MagicBlock transaction size limit.
 agave-transaction-view = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.1" }
 solana-account = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.1" }
+solana-program-runtime = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.1" }
+solana-svm = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.1" }
 solana-transaction-context = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.30.1" }
 # Use the same Magic Program API for the rollups SDK and direct callers.
-magicblock-magic-program-api = { git = "https://github.com/magicblock-labs/magicblock-validator.git", rev = "0950b7c32ed8540d504fbfd0971269107a6c9f69" }
+magicblock-magic-program-api = { git = "https://github.com/magicblock-labs/magicblock-validator.git", rev = "40142eca74a4d9bff30025791bbad66e31a5e460" }

@@ -297,6 +297,7 @@ impl Scenario for TransactionAuthority {
                                 "invalidwritableaccount",
                                 "readonlydatamodified",
                                 "externalaccountdatamodified",
+                                "instruction modified data of an account it does not own",
                                 "immutable",
                             ]
                             .iter()
