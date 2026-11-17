@@ -1,7 +1,7 @@
 use std::{rc::Rc, time::Duration};
 
 use super::{
-    await_local_value, check_value, delegate_cells, fetch_replies, finish_undelegation,
+    await_fetched_value, await_local_value, await_released, check_value, delegate_cells, fetch_replies, finish_undelegation,
     hold_undelegation, BASE_REFRESH, BASE_REWRITE, ER_WRITE,
 };
 use crate::{ACCOUNT_OWNERS, ACCOUNT_SPACE, PAYER_LAMPORTS};
@@ -55,11 +55,11 @@ impl Scenario for WsReconnect {
 
         finish_undelegation(&self.base, settlement, keys, &protected).await?;
 
-        // Base confirmation does not mean the ER has completed the handoff to a read-only mirror.
+        await_released(er, keys).await?;
         cells.write(BASE_REWRITE, keys).await?;
-        await_local_value(
+        await_fetched_value(
             er,
-            "ER has refreshed the settled account",
+            "released account reacquires base state",
             keys,
             BASE_REWRITE,
         )

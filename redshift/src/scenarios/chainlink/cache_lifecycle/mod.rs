@@ -199,6 +199,26 @@ async fn await_local_value(
         .await
 }
 
+async fn await_released(er: &ErCtx, keys: &[Pubkey]) -> Result<()> {
+    er.api()
+        .await_query("undelegated accounts leave the resident cache", async || {
+            let accounts = er.local_accounts(&ACCOUNT_OWNERS, keys).await?;
+            let resident = accounts.iter().filter(|account| account.is_some()).count();
+            Ok(wait::when(resident == 0, resident))
+        })
+        .await?;
+    Ok(())
+}
+
+/// A read that races release may not establish a new subscription.
+async fn await_fetched_value(er: &ErCtx, what: &str, keys: &[Pubkey], expected: u64) -> Result<()> {
+    er.api()
+        .await_query(what, async || {
+            Ok(wait::check(check_value(&er.accounts(keys).await?, expected)))
+        })
+        .await
+}
+
 fn check_value(accounts: &[Option<Account>], expected: u64) -> Result<()> {
     for account in accounts {
         let actual = account.as_ref().and_then(|a| CellHeader::written_id(&a.data));

@@ -1,11 +1,12 @@
 use std::time::Duration;
 
-use anyhow::{ensure, Context};
-use redsuite_core::{programs::REDLINE, ChainCtx, Result};
+use anyhow::ensure;
+use redsuite_core::{programs::REDLINE, wait, ChainCtx, Result};
 
 use super::{
-    await_local_value, cache_evictions, check_value, delegate_cells, finish_undelegation,
-    hold_undelegation, CacheLifecycle, BASE_REFRESH, BASE_REWRITE, ER_WRITE,
+    await_fetched_value, await_local_value, await_released, cache_evictions, check_value,
+    delegate_cells, finish_undelegation, hold_undelegation, CacheLifecycle, BASE_REFRESH,
+    BASE_REWRITE, ER_WRITE,
 };
 use crate::{ACCOUNT_OWNERS, ACCOUNT_SPACE, PAYER_LAMPORTS};
 
@@ -35,6 +36,14 @@ impl CacheLifecycle {
         check_value(&images, ER_WRITE)?;
 
         let settlement = hold_undelegation(er, &self.faults, &funder, pending, TIMEOUT).await?;
+        wait::retry("gRPC mirror coverage before WebSocket loss", TIMEOUT, async || {
+            let metrics = er.scrape_metrics().await?;
+            let both = metrics.get("engine_chainsync_coverage{coverage=\"both\"}").unwrap_or_default();
+            let ws_only = metrics.get("engine_chainsync_coverage{coverage=\"ws_only\"}").unwrap_or_default();
+            ensure!(both >= cloned.len() as f64 && ws_only == 0.0, "coverage: {both} both, {ws_only} WebSocket-only");
+            Ok(())
+        })
+        .await?;
         self.blackout_discovery(&keys);
         finish_undelegation(&self.base, settlement, pending, &images).await?;
         cells.write(BASE_REWRITE, pending).await?;
@@ -47,11 +56,11 @@ impl CacheLifecycle {
             BASE_REFRESH,
         )
         .await?;
-        await_local_value(er, "gRPC discovers undelegation", pending, BASE_REWRITE)
-            .await
-            .context("gRPC refreshed the cloned account but not the settled accounts")?;
+        await_released(er, pending).await?;
 
         self.faults.reset().await?;
+        await_fetched_value(er, "released accounts reacquire base state", pending, BASE_REWRITE)
+            .await?;
 
         ensure!(
             cache_evictions(er).await? == evictions_before,

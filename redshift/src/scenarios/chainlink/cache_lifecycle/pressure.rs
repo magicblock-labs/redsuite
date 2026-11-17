@@ -7,7 +7,7 @@ use keypair::Keypair;
 use pubkey::Pubkey;
 use redsuite_core::{
     api::transaction_meta,
-    netfault::{Held, RuleHandle, Selector},
+    netfault::RuleHandle,
     programs::{CellHeader, HashState, REDLINE},
     rpc_types::response::TransactionError,
     system, ChainCtx, ErCtx, Result, TxSender,
@@ -17,7 +17,7 @@ use tokio::time;
 use tracing::instrument;
 
 use super::{
-    await_local_value, cache_evictions, check_value, churn_cache, delegate_cells,
+    await_fetched_value, await_released, cache_evictions, churn_cache, delegate_cells,
     finish_undelegation, hold_undelegation, CacheLifecycle, BASE_REFRESH, BASE_REWRITE,
     CACHE_CAPACITY, ER_WRITE,
 };
@@ -55,16 +55,13 @@ impl CacheAccounts {
 
 impl CacheLifecycle {
     pub(super) async fn pressure(&self, pool: &[Pubkey]) -> Result<()> {
-        let (accounts, stale, settlement) = self.prepare_accounts().await?;
+        let (accounts, settlement) = self.prepare_accounts().await?;
         let er = &self.er;
         let evictions = cache_evictions(er).await?;
         let mut traffic = Traffic::new(er, &accounts)?;
         let protected = accounts.keys.len();
         time::timeout(SCENARIO_TIMEOUT, async {
             traffic.progress(protected).await.context("warmed traffic starts")?;
-            for notification in stale {
-                notification.release();
-            }
             traffic.during(protected, churn_cache(er, pool, evictions)).await?;
             self.blackout_discovery(&accounts.keys);
             traffic
@@ -82,7 +79,7 @@ impl CacheLifecycle {
         .await??;
 
         ensure!(self.base.accounts(accounts.delegated()).await? == accounts.base_delegated);
-        self.faults.reset().await
+        Ok(())
     }
 
     pub(super) async fn prepare_pool(&self) -> Result<Vec<Pubkey>> {
@@ -99,7 +96,7 @@ impl CacheLifecycle {
     }
 
     #[instrument(skip_all, err)]
-    async fn prepare_accounts(&self) -> Result<(CacheAccounts, Vec<Held>, RuleHandle)> {
+    async fn prepare_accounts(&self) -> Result<(CacheAccounts, RuleHandle)> {
         let er = &self.er;
         let validator = er.identity();
         let funder = self.base.funded_payer(PAYER_LAMPORTS).await?;
@@ -115,17 +112,7 @@ impl CacheLifecycle {
             .await?;
         let mirror = keys.remove(0);
         let (delegated, pending) = keys.split_at(DELEGATED_COUNT);
-        // Deliver the base delegation images only after the ER has written or begun settling them.
-        let stale: Vec<_> = keys
-            .iter()
-            .map(|key| {
-                self.faults.intercept(
-                    Selector::method("programNotification").ws().notification().account(key),
-                )
-            })
-            .collect();
         delegate_cells(&self.base, &funder, validator, 1..keys.len() + 1).await?;
-        let stale = try_join_all(stale.into_iter().map(|trap| trap.wait(TIMEOUT))).await?;
         er.accounts(&keys).await?;
         er.cells(REDLINE, &payer).write(ER_WRITE, &keys[1..]).await?;
         let settlement = hold_undelegation(er, &self.faults, &funder, pending, TIMEOUT).await?;
@@ -142,7 +129,6 @@ impl CacheLifecycle {
                 base_delegated,
                 sender,
             },
-            stale,
             settlement,
         ))
     }
@@ -159,23 +145,15 @@ impl CacheLifecycle {
         finish_undelegation(&self.base, settlement, pending, accounts.pending_images()).await?;
         let cells = self.base.cells(REDLINE, &accounts.funder);
         cells.write(BASE_REWRITE, pending).await?;
-        time::timeout(
-            TIMEOUT,
-            await_local_value(
-                er,
-                "ER discovers the completed undelegation",
-                pending,
-                BASE_REWRITE,
-            ),
-        )
-        .await
-        .context("ER did not discover the completed undelegation within the deadline")??;
+        // ChainSync can spend a separate HTTP retry budget on each pending account.
+        time::timeout(Duration::from_secs(30), await_released(er, pending))
+            .await
+            .context("ER did not release the completed undelegation within the deadline")??;
+        self.faults.reset().await?;
+        await_fetched_value(er, "released accounts reacquire base state", pending, BASE_REWRITE)
+            .await?;
         cells.write(BASE_REFRESH, readonly).await?;
-        // Base confirmation does not wait for ER subscription delivery.
-        er.api()
-            .await_accounts(readonly, "final readonly mirror synchronized", |observed| {
-                check_value(observed, BASE_REFRESH)
-            })
+        await_fetched_value(er, "final readonly mirror synchronized", readonly, BASE_REFRESH)
             .await?;
         let local = er.local_accounts(&ACCOUNT_OWNERS, readonly).await?;
         // Readonly entries may be evicted after the fetch.
