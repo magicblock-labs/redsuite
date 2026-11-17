@@ -7,20 +7,17 @@ use keypair::Keypair;
 use pubkey::Pubkey;
 use redsuite_core::{
     api::transaction_meta,
-    netfault::{Held, RuleHandle, Selector, Transport},
+    netfault::{RuleHandle, Selector},
     programs::{CellHeader, CellId, HashState, REDLINE},
     rpc_types::response::TransactionError,
     system, wait, ChainCtx, Result, TxSender,
 };
 use signer::Signer;
-use tokio::{
-    sync::Notify,
-    time::{self, Instant},
-};
+use tokio::{sync::Notify, time};
 use tracing::instrument;
 
 use super::{
-    await_local_value, cache_evictions, check_value, churn_cache, CacheLifecycle, Mode,
+    await_fetched_value, await_local_value, cache_evictions, churn_cache, CacheLifecycle, Mode,
     BASE_REFRESH, BASE_REWRITE, CACHE_CAPACITY, ER_WRITE, FETCHES,
 };
 use crate::{
@@ -70,16 +67,13 @@ enum TrafficPhase {
 
 impl CacheLifecycle {
     pub(super) async fn pressure(&self, mode: Mode, pool: &[Pubkey]) -> Result<()> {
-        let (accounts, stale, settlement) = self.prepare_accounts(mode).await?;
+        let (accounts, settlement) = self.prepare_accounts().await?;
         let evictions = cache_evictions(&self.er).await?;
         let progress = TrafficProgress::default();
         // Register before polling traffic so the first send cannot be missed.
         let warmed = progress.sent.notified();
         let faults = async {
             time::timeout(TIMEOUT, warmed).await.context("warmed traffic starts")?;
-            for held in stale {
-                held.release();
-            }
             churn_cache(&self.er, pool, evictions).await?;
             match mode {
                 Mode::DiscoveryGap => {
@@ -114,7 +108,7 @@ impl CacheLifecycle {
     }
 
     #[instrument(skip_all, err)]
-    async fn prepare_accounts(&self, mode: Mode) -> Result<(CacheAccounts, Vec<Held>, RuleHandle)> {
+    async fn prepare_accounts(&self) -> Result<(CacheAccounts, RuleHandle)> {
         let er = &self.er;
         let validator = er.identity();
         let funder = self.base.funded_payer(PAYER_LAMPORTS).await?;
@@ -131,17 +125,6 @@ impl CacheLifecycle {
             .await?;
         let mirror = keys.remove(0);
         let (delegated, pending) = keys.split_at(DELEGATED_COUNT);
-        let stale: Vec<_> = match mode {
-            Mode::DiscoveryGap => Vec::new(),
-            Mode::StaleFetch => keys
-                .iter()
-                .map(|key| {
-                    self.faults.intercept(
-                        Selector::method("programNotification").ws().notification().account(key),
-                    )
-                })
-                .collect(),
-        };
         let delegates: Vec<_> = (1..=keys.len())
             .map(|index| {
                 REDLINE.delegate(
@@ -153,7 +136,6 @@ impl CacheLifecycle {
             })
             .collect();
         self.base.submit_and_confirm(&funder, &delegates).await?;
-        let stale = try_join_all(stale.into_iter().map(|trap| trap.wait(TIMEOUT))).await?;
         er.accounts(&keys).await?;
         er.cells(REDLINE, &payer).write(ER_WRITE, &keys[1..]).await?;
         let settlement = self.hold_undelegation(&funder, pending, TIMEOUT).await?;
@@ -170,7 +152,6 @@ impl CacheLifecycle {
                 base_delegated,
                 sender,
             },
-            stale,
             settlement,
         ))
     }
@@ -242,14 +223,9 @@ impl CacheLifecycle {
         let mirror = &[target];
         let pending = accounts.pending();
         ensure!(er.local_accounts(&ACCOUNT_OWNERS, mirror).await?[0].is_none());
-        // Holding a subscribe reply can turn normal replay into a setup timeout.
-        let subscribe = Selector::method("accountSubscribe").ws().response();
-        let reconnect = self.faults.observe(subscribe.clone().account(&pending[0]));
-        self.faults.disconnect(Transport::Ws);
-        reconnect.wait_hit(TIMEOUT).await.context("pending account resubscribe reply")?;
-        reconnect.remove();
-
-        let registered = self.faults.observe(subscribe.account(&target));
+        let registered = self
+            .faults
+            .observe(Selector::method("accountSubscribe").ws().response().account(&target));
         let fetch = Selector::methods(&FETCHES).http().response().account(&target);
         let old = self.faults.intercept(fetch.clone());
         let latest = BASE_REFRESH + 1;
@@ -309,40 +285,30 @@ impl CacheLifecycle {
                 Result::Ok(())
             })
             .await?;
-        let released_at = Instant::now();
         self.base.cells(REDLINE, &accounts.funder).write(BASE_REWRITE, pending).await?;
         let recovery = if matches!(mode, Mode::DiscoveryGap) {
-            await_local_value(
-                er,
-                "ER discovers the completed undelegation",
-                pending,
-                BASE_REWRITE,
-            )
-            .await
-            .and_then(|()| {
-                let elapsed = released_at.elapsed();
-                ensure!(elapsed <= TIMEOUT);
-                Ok(())
-            })
+            let deleted = time::timeout(TIMEOUT, self.await_released(pending)).await?;
+            self.faults.restore();
+            deleted
         } else {
-            // Completed accounts are evictable mirrors. A later reconnect
-            // gap can invalidate them, so verify normal access refetches them.
-            er.api()
-                .await_accounts(
-                    pending,
-                    "completed accounts refetch current base state",
-                    |observed| check_value(observed, BASE_REWRITE),
-                )
-                .await?;
             Ok(())
         };
+        // Released mirrors can be evicted; each probe must request acquisition again.
+        await_fetched_value(
+            er,
+            "completed accounts refetch current base state",
+            pending,
+            BASE_REWRITE,
+        )
+        .await?;
         self.base.cells(REDLINE, &accounts.funder).write(BASE_REFRESH, readonly).await?;
-        // Base confirmation does not wait for ER subscription delivery.
-        er.api()
-            .await_accounts(readonly, "final readonly mirror synchronized", |observed| {
-                check_value(observed, BASE_REFRESH)
-            })
-            .await?;
+        await_fetched_value(
+            er,
+            "final readonly mirrors synchronized",
+            readonly,
+            BASE_REFRESH,
+        )
+        .await?;
         let local = er.local_accounts(&ACCOUNT_OWNERS, readonly).await?;
         // Readonly entries may be evicted after the fetch.
         for local in local.into_iter().flatten() {

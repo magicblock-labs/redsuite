@@ -7,7 +7,6 @@ authors.workspace = true
 
 [dependencies]
 accountsdb = { package = "magicblock-accountsdb", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.28.0" }
-engine-account = { package = "solana-account", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.28.0" }
 ledger = { package = "magicblock-ledger", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.28.0", features = ["testkit"] }
 nucleus = { package = "magicblock-engine-nucleus", git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.28.0" }
 solana-rent = { version = "4.3", features = ["serde"] }
