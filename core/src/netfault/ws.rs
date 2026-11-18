@@ -7,13 +7,14 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
     SinkExt, StreamExt,
 };
-use json::{JsonValueTrait, Value};
+use json::{JsonContainerTrait, JsonValueTrait, Value};
 use pubkey::Pubkey;
 use std::{
     cell::{Cell, RefCell},
     collections::{hash_map::Entry, HashMap},
     fmt,
     rc::Rc,
+    slice,
     time::Duration,
 };
 use tokio::{
@@ -204,12 +205,16 @@ type Outbound = mpsc::UnboundedSender<Delivery>;
 struct Delivery {
     frame: Message,
     holding: Option<Holding>,
-    ack: Option<Rc<Subscription>>,
+    acks: Vec<Rc<Subscription>>,
 }
 
 impl Delivery {
     fn plain(frame: Message) -> Self {
-        Self { frame, holding: None, ack: None }
+        Self {
+            frame,
+            holding: None,
+            acks: Vec::new(),
+        }
     }
 
     fn send(self, outbound: &Outbound) -> Result<()> {
@@ -250,7 +255,7 @@ impl Reply {
         Delivery {
             frame: Message::Text(frame),
             holding,
-            ack: self.ack,
+            acks: self.ack.into_iter().collect(),
         }
         .send(outbound)
     }
@@ -300,31 +305,48 @@ impl Relay<'_> {
             return self.base.send(frame).await.context("write to base chain");
         };
         let parsed: Value = json::from_str(&text).unwrap_or_default();
-        let request = rpc::request(Transport::Ws, &parsed);
-        self.session.trace(
-            self.shared,
-            Some(&request),
-            format_args!("accountSubscribe request id={}", parsed["id"]),
-        );
-        let unsubscribe = if request.method.ends_with("Unsubscribe") {
-            parsed["params"][0]
-                .as_u64()
-                .and_then(|id| self.session.unsubscribe(self.shared, id))
-        } else {
-            None
-        };
-        let (decision, _hold) = gate(self.shared, request.clone()).resolve().await;
-        match decision {
-            Decision::Discard => bail!("test discarded a WS request"),
-            Decision::Reject(message) => {
-                return Delivery::plain(Message::Text(rpc::rejection(&parsed, &message).into()))
-                    .send(&self.outbound);
+        let requests = parsed.as_array().map_or(slice::from_ref(&parsed), |batch| batch.as_slice());
+        let mut forwarded = Vec::new();
+        let mut holds = Vec::new();
+        for member in requests {
+            let request = rpc::request(Transport::Ws, member);
+            self.session.trace(
+                self.shared,
+                Some(&request),
+                format_args!("accountSubscribe request id={}", member["id"]),
+            );
+            let unsubscribe = if request.method.ends_with("Unsubscribe") {
+                member["params"][0]
+                    .as_u64()
+                    .and_then(|id| self.session.unsubscribe(self.shared, id))
+            } else {
+                None
+            };
+            let (decision, holding) = gate(self.shared, request.clone()).resolve().await;
+            match decision {
+                Decision::Discard => bail!("test discarded a WS request"),
+                Decision::Reject(message) => Delivery {
+                    frame: Message::Text(rpc::rejection(member, &message).into()),
+                    holding,
+                    acks: Vec::new(),
+                }
+                .send(&self.outbound)?,
+                Decision::Release | Decision::Rewrite(..) => {
+                    if let Some(id) = rpc::id(member) {
+                        self.pending.insert(id, (request, unsubscribe));
+                    }
+                    forwarded.push(member);
+                    holds.extend(holding);
+                }
             }
-            Decision::Release | Decision::Rewrite(..) => {}
         }
-        if let Some(id) = rpc::id(&parsed) {
-            self.pending.insert(id, (request, unsubscribe));
-        }
+        let text = if forwarded.len() == requests.len() {
+            text
+        } else if forwarded.is_empty() {
+            return Ok(());
+        } else {
+            json::to_string(&forwarded)?.into()
+        };
         self.base.send(Message::Text(text)).await.context("write request to base chain")
     }
 
@@ -375,9 +397,41 @@ impl Relay<'_> {
         let Ok(parsed) = json::from_str::<Value>(&text) else {
             return Delivery::plain(Message::Text(text)).send(&self.outbound);
         };
+        if let Some(batch) = parsed.as_array() {
+            let members: Vec<_> = batch
+                .iter()
+                .map(|member| {
+                    let (operation, ack) = self.identify_reply(member);
+                    (gate(self.shared, operation), ack)
+                })
+                .collect();
+            if members.iter().all(|(gate, _)| matches!(gate, Gate::Decided(Decision::Release))) {
+                return Delivery {
+                    frame: Message::Text(text),
+                    holding: None,
+                    acks: members.into_iter().filter_map(|(_, ack)| ack).collect(),
+                }
+                .send(&self.outbound);
+            }
+            // A held member must not stall unrelated replies or their ACKs.
+            for (member, (gate, ack)) in batch.iter().zip(members) {
+                self.reply(
+                    Reply {
+                        text: member.to_string().into(),
+                        parsed: member.clone(),
+                        ack,
+                    },
+                    gate,
+                )?;
+            }
+            return Ok(());
+        }
         let (operation, ack) = self.identify_reply(&parsed);
-        let reply = Reply { text, parsed, ack };
-        match gate(self.shared, operation) {
+        self.reply(Reply { text, parsed, ack }, gate(self.shared, operation))
+    }
+
+    fn reply(&mut self, reply: Reply, gate: Gate) -> Result<()> {
+        match gate {
             Gate::Decided(decision) => reply.deliver(&self.outbound, decision, None),
             pending => {
                 let outbound = self.outbound.clone();
@@ -422,9 +476,9 @@ async fn write_to_validator(
     shared: &Shared,
     session: &Session,
 ) -> Result<()> {
-    while let Some(Delivery { frame, holding: _hold, ack }) = outbound.recv().await {
+    while let Some(Delivery { frame, holding: _hold, acks }) = outbound.recv().await {
         validator.send(frame).await.context("write to validator")?;
-        if let Some(sub) = ack {
+        for sub in acks {
             session.trace(
                 shared,
                 Some(&sub.request),
