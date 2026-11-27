@@ -100,7 +100,7 @@ pub fn catalog() -> Vec<ScenarioEntry> {
         .prepare_with(&replication::replication_promotion::PREPARE),
         scenario!(
             committor::dlp_v2_lifecycle::DlpV2Lifecycle,
-            shared(&DEFAULT, &[Fixture::RedshiftProgram], ())
+            fresh(&[Fixture::RedshiftProgram], ())
         )
         .named("dlp_v2_lifecycle")
         .explicit_only(),

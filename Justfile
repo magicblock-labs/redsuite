@@ -13,7 +13,7 @@ unexport REDSUITE_ACCOUNTSDB_DIR
 [private]
 default:
     @just --list --unsorted
-    @echo 'After building, start, test, and discard the DLP ledger with `just base-start dlp-lifecycle base-stop`.'
+    @echo 'After building, test and discard the DLP ledger with `just dlp-lifecycle base-stop`.'
     @just status
 
 # Show both bases, their RPC addresses and PIDs, and any leftover rollups.
@@ -45,8 +45,8 @@ alias dlp-down := base-stop
 # Build the programs and discard the DLP base. The next base-start loads them.
 dlp-build-and-reset: dlp-build base-stop
 
-# Run delegate, commit, and undelegate on the running DLP base.
-dlp-lifecycle:
+# Restart the base with the latest DLP build, then run delegate, commit, and undelegate.
+dlp-lifecycle: base-restart
     @just _test dlp_v2_lifecycle
 
 # Test buffered commits and undelegations with 8 KiB accounts on the DLP base.
