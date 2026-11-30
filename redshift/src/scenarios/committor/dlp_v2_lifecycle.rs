@@ -24,7 +24,7 @@ impl PrivateErScenario for DlpV2Lifecycle {
     async fn setup(base: Rc<BaseCtx>, _: ()) -> Result<Self> {
         let mut rng = random::rng(base.config().seed, &["redshift", "dlp_v2_lifecycle"], 0);
         let payer = base.seeded_payer(&mut rng, crate::PAYER_LAMPORTS).await?;
-        let validator = random::keypair(&mut rng);
+        let validator = base.seeded_payer(&mut rng, crate::PAYER_LAMPORTS).await?;
         let cluster_id = random::keypair(&mut rng);
         base.submit_and_confirm_with(
             &payer,
@@ -109,10 +109,8 @@ impl DlpV2Lifecycle {
                     CommitFinalizeArgs {
                         commit_seq,
                         lamports: account.lamports,
-                        owner: REDSHIFT.id(),
                         allow_undelegation,
                         payload_kind: CommitPayloadKind::FullData.value(),
-                        payload_alignment_padding: 0,
                         payload: account.data,
                     },
                 )?],
