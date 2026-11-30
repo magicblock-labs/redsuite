@@ -49,6 +49,10 @@ dlp-build-and-reset: dlp-build base-stop
 dlp-lifecycle: base-restart
     @just _test dlp_v2_lifecycle
 
+# Run the same direct lifecycle through WriteStateBuffer and CommitFinalizeFromBuffer.
+dlp-buffered-lifecycle: base-restart
+    @just _test dlp_v2_buffered_lifecycle
+
 # Test buffered commits and undelegations with 8 KiB accounts on the DLP base.
 dlp-buffered:
     @just _test dlp_v2_buffered_settlement
