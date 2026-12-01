@@ -72,7 +72,7 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
             run(program_id, accounts, &operations)
         }
         Instruction::HandleResult => settlement::handle_result(accounts, remaining),
-        Instruction::DelegateV2 { id } => delegate_v2(program_id, accounts, id),
+        Instruction::DelegateV2 { indices } => delegate_v2(program_id, accounts, &indices),
     }
 }
 
@@ -356,63 +356,107 @@ fn delegate(
     )
 }
 
-fn delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], id: CellId) -> ProgramResult {
-    let [payer, cell, owner, buffer, _state, cluster, system, dlp, authority] = accounts else {
+fn delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], indices: &[u64]) -> ProgramResult {
+    if indices.is_empty() || accounts.len() != 6 + 3 * indices.len() {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+    let [payer, owner, cluster, system, remaining @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    if authority.key != &id.authority || !authority.is_signer {
+    let (account_triplets, tail) = remaining.split_at(3 * indices.len());
+    let [dlp, authority] = tail else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+
+    if !authority.is_signer {
         return Err(ProgramError::MissingRequiredSignature);
     }
     if owner.key != program_id
-        || cell.owner != program_id
         || dlp.key != &dpi::id()
         || system.key != &sdk_ids::system_program::ID
     {
         return Err(ProgramError::IncorrectProgramId);
     }
-    let (address, bump) = id.pda(program_id);
-    if cell.key != &address {
-        return Err(ProgramError::InvalidSeeds);
-    }
-    if CellHeader::try_decode(&cell.try_borrow_data()?)
-        .map_err(|_| ProgramError::InvalidAccountData)?
-        .id
-        != id
+
+    let ids: Vec<_> = indices.iter().map(|index| CellId::new(*authority.key, *index)).collect();
+    let index_bytes: Vec<_> = indices.iter().map(|index| index.to_le_bytes()).collect();
+    let bumps: Vec<_> = ids.iter().map(|id| [id.pda(program_id).1]).collect();
+    let cell_signers: Vec<[&[u8]; 4]> = ids
+        .iter()
+        .zip(&index_bytes)
+        .zip(&bumps)
+        .map(|((id, index), bump)| [CellId::SEED, id.authority.as_ref(), index, bump])
+        .collect();
+    let mut entries = Vec::with_capacity(ids.len());
+
+    for (((id, account_triplet), index), cell_signer) in ids
+        .iter()
+        .zip(account_triplets.chunks_exact(3))
+        .zip(&index_bytes)
+        .zip(&cell_signers)
     {
-        return Err(ProgramError::InvalidSeeds);
+        let [cell, buffer, _state] = account_triplet else {
+            return Err(ProgramError::NotEnoughAccountKeys);
+        };
+        let (address, bump) = id.pda(program_id);
+        if cell.key != &address || cell.owner != program_id {
+            return Err(ProgramError::InvalidSeeds);
+        }
+        if CellHeader::try_decode(&cell.try_borrow_data()?)
+            .map_err(|_| ProgramError::InvalidAccountData)?
+            .id
+            != *id
+        {
+            return Err(ProgramError::InvalidSeeds);
+        }
+
+        let buffer_prefix = [dpi::legacy::pda::DELEGATE_BUFFER_TAG, cell.key.as_ref()];
+        let buffer_bump = [Pubkey::find_program_address(&buffer_prefix, program_id).1];
+        let buffer_signer = [buffer_prefix[0], buffer_prefix[1], buffer_bump.as_slice()];
+        create_pda(
+            buffer,
+            program_id,
+            cell.data_len(),
+            &[&buffer_signer],
+            system,
+            payer,
+            false,
+        )?;
+        buffer.try_borrow_mut_data()?.copy_from_slice(&cell.try_borrow_data()?);
+        cell.try_borrow_mut_data()?.fill(0);
+        cell.assign(system.key);
+        invoke_signed(
+            &system_instruction::assign(cell.key, dlp.key),
+            &[cell.clone(), system.clone()],
+            &[cell_signer],
+        )?;
+
+        entries.push(dpi::instruction_builder::DelegateEntry::new(
+            *cell.key,
+            bump,
+            [CellId::SEED, id.authority.as_ref(), index]
+                .into_iter()
+                .map(|seed| dpi::DelegationSeed { value: seed.to_vec() })
+                .collect(),
+        ));
     }
-    let index = id.index.to_le_bytes();
-    let seeds: &[&[u8]] = &[CellId::SEED, id.authority.as_ref(), &index];
-    let cell_seeds = &[CellId::SEED, id.authority.as_ref(), &index, &[bump]];
-    let buffer_seeds = &[dpi::legacy::pda::DELEGATE_BUFFER_TAG, cell.key.as_ref()];
-    let (_, buffer_bump) = Pubkey::find_program_address(buffer_seeds, program_id);
-    let buffer_seeds = &[buffer_seeds[0], buffer_seeds[1], &[buffer_bump]];
-    create_pda(
-        buffer,
-        program_id,
-        cell.data_len(),
-        &[buffer_seeds],
-        system,
-        payer,
-        false,
-    )?;
-    buffer.try_borrow_mut_data()?.copy_from_slice(&cell.try_borrow_data()?);
-    cell.try_borrow_mut_data()?.fill(0);
-    cell.assign(system.key);
-    invoke_signed(
-        &system_instruction::assign(cell.key, dlp.key),
-        &[cell.clone(), system.clone()],
-        &[cell_seeds],
-    )?;
-    let args = dpi::DelegateArgs::new(
-        bump,
-        seeds.iter().map(|seed| dpi::DelegationSeed { value: seed.to_vec() }).collect(),
-    );
+
     let instruction =
-        dpi::instruction_builder::delegate(*payer.key, *cell.key, *program_id, *cluster.key, args)
+        dpi::instruction_builder::delegate_many(*payer.key, *program_id, *cluster.key, entries)
             .map_err(|_| ProgramError::InvalidInstructionData)?;
-    invoke_signed(&instruction, accounts, &[cell_seeds])?;
-    sdk::utils::close_pda_with_system_transfer(buffer, &[buffer_seeds], payer, system)
+    let signers: Vec<&[&[u8]]> = cell_signers.iter().map(|seeds| seeds.as_slice()).collect();
+    invoke_signed(&instruction, accounts, &signers)?;
+
+    for account_triplet in account_triplets.chunks_exact(3) {
+        let [cell, buffer, _state] = account_triplet else {
+            return Err(ProgramError::NotEnoughAccountKeys);
+        };
+        let buffer_prefix = [dpi::legacy::pda::DELEGATE_BUFFER_TAG, cell.key.as_ref()];
+        let buffer_bump = [Pubkey::find_program_address(&buffer_prefix, program_id).1];
+        let buffer_signer = [buffer_prefix[0], buffer_prefix[1], buffer_bump.as_slice()];
+        sdk::utils::close_pda_with_system_transfer(buffer, &[&buffer_signer], payer, system)?;
+    }
+    Ok(())
 }
 
 fn resize(program_id: &Pubkey, accounts: &[AccountInfo], space: usize) -> ProgramResult {

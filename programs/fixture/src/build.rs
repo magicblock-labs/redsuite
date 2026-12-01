@@ -87,23 +87,47 @@ impl Program {
     }
 
     pub fn delegate_v2(self, payer: Pubkey, id: CellId, cluster: Pubkey) -> SolanaInstruction {
-        let cell = self.pda(id).0;
-        let buffer = dpi::legacy::pda::delegate_buffer_pda_from_delegated_account_and_owner_program(
-            &cell, &self.id,
-        );
-        self.encode(
-            Instruction::DelegateV2 { id },
-            vec![
-                AccountMeta::new(payer, true),
+        self.delegate_v2_many(payer, &[id], cluster)
+    }
+
+    pub fn delegate_v2_many(
+        self,
+        payer: Pubkey,
+        ids: &[CellId],
+        cluster: Pubkey,
+    ) -> SolanaInstruction {
+        let authority = ids.first().expect("at least one cell to delegate").authority;
+        assert!(ids.iter().all(|id| id.authority == authority));
+
+        let mut accounts = Vec::with_capacity(6 + 3 * ids.len());
+        accounts.extend([
+            AccountMeta::new(payer, true),
+            AccountMeta::new_readonly(self.id, false),
+            AccountMeta::new_readonly(cluster, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ]);
+        for id in ids {
+            let cell = self.pda(*id).0;
+            let buffer =
+                dpi::legacy::pda::delegate_buffer_pda_from_delegated_account_and_owner_program(
+                    &cell, &self.id,
+                );
+            accounts.extend([
                 AccountMeta::new(cell, false),
-                AccountMeta::new_readonly(self.id, false),
                 AccountMeta::new(buffer, false),
                 AccountMeta::new(dpi::delegation_state_pda(&cell), false),
-                AccountMeta::new_readonly(cluster, false),
-                AccountMeta::new_readonly(system_program::ID, false),
-                AccountMeta::new_readonly(dpi::id(), false),
-                AccountMeta::new_readonly(id.authority, true),
-            ],
+            ]);
+        }
+        accounts.extend([
+            AccountMeta::new_readonly(dpi::id(), false),
+            AccountMeta::new_readonly(authority, true),
+        ]);
+
+        self.encode(
+            Instruction::DelegateV2 {
+                indices: ids.iter().map(|id| id.index).collect(),
+            },
+            accounts,
         )
     }
 
