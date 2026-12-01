@@ -49,6 +49,10 @@ dlp-build-and-reset: dlp-build base-stop
 dlp-lifecycle: base-restart
     @just _test dlp_v2_lifecycle
 
+# Measure 5, 10 and 16-account v2 delegation batches and check the 20-account signer limit.
+dlp-batch-delegate: base-restart
+    @just _test dlp_v2_batch_delegate
+
 # Run the same direct lifecycle through WriteStateBuffer and CommitFinalizeFromBuffer.
 dlp-buffered-lifecycle: base-restart
     @just _test dlp_v2_buffered_lifecycle

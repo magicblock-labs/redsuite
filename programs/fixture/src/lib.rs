@@ -48,7 +48,7 @@ pub enum Instruction {
     // Magic appends its externally encoded response after this discriminator.
     HandleResult,
     DelegateV2 {
-        id: CellId,
+        indices: Vec<u64>,
     },
 }
 

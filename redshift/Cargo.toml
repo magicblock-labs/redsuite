@@ -34,6 +34,7 @@ instruction = { workspace = true }
 pubkey = { workspace = true }
 hash = { workspace = true }
 transaction = { workspace = true }
+message = { workspace = true }
 keypair = { workspace = true }
 signature = { workspace = true }
 account = { workspace = true }
