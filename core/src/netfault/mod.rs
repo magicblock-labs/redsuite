@@ -126,7 +126,7 @@ impl Selector {
 enum Decision {
     Release,
     Discard,
-    Reject(String),
+    Reject(i64, String),
     Rewrite(Operation, Rewrite),
 }
 
@@ -246,7 +246,9 @@ fn gate(shared: &Shared, operation: Operation) -> Gate {
             rule.hits.record();
             match &rule.effect {
                 Effect::Observe => unreachable!("observers never decide"),
-                Effect::Reject(message) => return Gate::Decided(Decision::Reject(message.clone())),
+                Effect::Reject(message) => {
+                    return Gate::Decided(Decision::Reject(rpc::REJECTED, message.clone()))
+                }
                 Effect::Rewrite(rewrite) => {
                     return Gate::Decided(Decision::Rewrite(operation, rewrite.clone()));
                 }
@@ -301,7 +303,11 @@ impl Held {
     }
 
     pub fn reject(self, message: &str) {
-        let _ = self.decide.send(Decision::Reject(message.to_owned()));
+        self.reject_with(rpc::REJECTED, message);
+    }
+
+    pub fn reject_with(self, code: i64, message: &str) {
+        let _ = self.decide.send(Decision::Reject(code, message.to_owned()));
     }
 }
 

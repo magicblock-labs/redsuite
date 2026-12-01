@@ -100,7 +100,11 @@ async fn serve_http(mut socket: TcpStream, upstream: Url, client: Client, shared
         let (decision, _request_hold) = gate(&shared, operation.clone()).resolve().await;
         let (status, text, _response_hold) = match decision {
             Decision::Discard => return,
-            Decision::Reject(message) => (StatusCode::OK, rpc::rejection(&parsed, &message), None),
+            Decision::Reject(code, message) => (
+                StatusCode::OK,
+                rpc::rejection(&parsed, code, &message),
+                None,
+            ),
             Decision::Release | Decision::Rewrite(..) => {
                 let (status, text) = match http::post_json(&client, &upstream, body).await {
                     Ok(text) => (StatusCode::OK, text),
@@ -114,9 +118,11 @@ async fn serve_http(mut socket: TcpStream, upstream: Url, client: Client, shared
                     Decision::Rewrite(operation, edit) => {
                         (status, rpc::rewritten(&text, &operation, &edit), holding)
                     }
-                    Decision::Reject(message) => {
-                        (StatusCode::OK, rpc::rejection(&parsed, &message), holding)
-                    }
+                    Decision::Reject(code, message) => (
+                        StatusCode::OK,
+                        rpc::rejection(&parsed, code, &message),
+                        holding,
+                    ),
                     Decision::Release => (status, text, holding),
                 }
             }

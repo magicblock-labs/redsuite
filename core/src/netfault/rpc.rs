@@ -63,10 +63,12 @@ pub(super) fn notification(value: &Value, base: Option<Operation>) -> Operation 
     operation
 }
 
-pub(super) fn rejection(value: &Value, message: &str) -> String {
+pub(super) const REJECTED: i64 = -32000;
+
+pub(super) fn rejection(value: &Value, code: i64, message: &str) -> String {
     json::json!({
         "jsonrpc": "2.0",
-        "error": { "code": -32000, "message": message },
+        "error": { "code": code, "message": message },
         "id": value["id"],
     })
     .to_string()
