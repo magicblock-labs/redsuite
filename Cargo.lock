@@ -32,18 +32,20 @@ dependencies = [
 [[package]]
 name = "agave-transaction-view"
 version = "4.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11af131e96e1a0df153db2d673a28293d171da78056104ec8e0d396e2bdf305b"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.28.0#fed7ef3bd80ade2c8d1a11af13c4bf83cec764d5"
 dependencies = [
+ "ahash 0.8.12",
  "solana-hash 4.4.0",
  "solana-message 4.4.1",
  "solana-packet 4.2.0",
+ "solana-program-runtime",
  "solana-pubkey 4.2.0",
  "solana-sdk-ids 3.1.0",
  "solana-short-vec 3.2.2",
  "solana-signature",
  "solana-svm-transaction",
  "solana-transaction 4.1.6",
+ "solana-transaction-context 4.2.2 (git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.28.0)",
 ]
 
 [[package]]
@@ -237,7 +239,7 @@ dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "regex",
@@ -1125,6 +1127,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
+name = "eager"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "abe71d579d1812060163dff96056261deb5bf6729b100fa2e36a68b9649ba3d3"
+
+[[package]]
 name = "ecdsa"
 version = "0.16.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1198,6 +1206,26 @@ dependencies = [
  "sec1",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "enum-iterator"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4549325971814bda7a44061bf3fe7e487d447cba01e4220a4b454d630d7a016"
+dependencies = [
+ "enum-iterator-derive",
+]
+
+[[package]]
+name = "enum-iterator-derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "685adfa4d6f3d765a26bc5dbc936577de9abf756c1feeb3089b01dd395034842"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
 ]
 
 [[package]]
@@ -1430,7 +1458,7 @@ version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23f76610e969fa1784327ded240f1e28a3fd9520c9cec93b636fcf62dd37f772"
 dependencies = [
- "five8_core 1.0.0",
+ "five8_core 0.1.2",
 ]
 
 [[package]]
@@ -1448,7 +1476,7 @@ version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a0f1728185f277989ca573a402716ae0beaaea3f76a8ff87ef9dd8fb19436c5"
 dependencies = [
- "five8_core 1.0.0",
+ "five8_core 0.1.2",
 ]
 
 [[package]]
@@ -2173,6 +2201,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "itertools"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2505,8 +2542,8 @@ dependencies = [
 
 [[package]]
 name = "magicblock-accountsdb"
-version = "0.24.0"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.24.0#4c6e2457a6d7d7930f832e8e748a7e55bbfbef73"
+version = "0.28.0"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.28.0#fed7ef3bd80ade2c8d1a11af13c4bf83cec764d5"
 dependencies = [
  "ahash 0.8.12",
  "bincode",
@@ -2514,12 +2551,12 @@ dependencies = [
  "clonetree",
  "derive_more",
  "heed",
- "magicblock-engine-nucleus 0.24.0",
+ "magicblock-engine-nucleus 0.28.0",
  "memmap2",
  "parking_lot",
  "rustix",
  "scc",
- "solana-account 4.3.1 (git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.24.0)",
+ "solana-account 4.3.1 (git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.28.0)",
  "solana-pubkey 4.2.0",
  "thiserror 2.0.21",
  "thread_local",
@@ -2591,7 +2628,7 @@ dependencies = [
  "solana-system-interface 2.0.0",
  "static_assertions",
  "strum",
- "thiserror 2.0.21",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -2622,13 +2659,25 @@ dependencies = [
  "solana-system-interface 3.2.0",
  "static_assertions",
  "strum",
- "thiserror 2.0.21",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "magicblock-engine-nucleus"
-version = "0.24.0"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.24.0#4c6e2457a6d7d7930f832e8e748a7e55bbfbef73"
+version = "0.26.4"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.26.4#8ed0c927180d07e9303a776141a634c8c1b74491"
+dependencies = [
+ "serde",
+ "serde_with",
+ "solana-keypair",
+ "solana-pubkey 4.2.0",
+ "solana-signer",
+]
+
+[[package]]
+name = "magicblock-engine-nucleus"
+version = "0.28.0"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.28.0#fed7ef3bd80ade2c8d1a11af13c4bf83cec764d5"
 dependencies = [
  "derive_more",
  "futures",
@@ -2645,28 +2694,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "magicblock-engine-nucleus"
-version = "0.26.4"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.26.4#8ed0c927180d07e9303a776141a634c8c1b74491"
-dependencies = [
- "serde",
- "serde_with",
- "solana-keypair",
- "solana-pubkey 4.2.0",
- "solana-signer",
-]
-
-[[package]]
 name = "magicblock-ledger"
-version = "0.24.0"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.24.0#4c6e2457a6d7d7930f832e8e748a7e55bbfbef73"
+version = "0.28.0"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.28.0#fed7ef3bd80ade2c8d1a11af13c4bf83cec764d5"
 dependencies = [
  "agave-transaction-view",
  "bitcode",
  "derive_more",
  "fjall",
  "flume",
- "magicblock-engine-nucleus 0.24.0",
+ "magicblock-engine-nucleus 0.28.0",
  "memmap2",
  "num_cpus",
  "oneshot",
@@ -3587,7 +3624,7 @@ dependencies = [
  "futures-util",
  "magicblock-accountsdb",
  "magicblock-config",
- "magicblock-engine-nucleus 0.24.0",
+ "magicblock-engine-nucleus 0.28.0",
  "magicblock-ledger",
  "magicblock-magic-program-api 1.1.1",
  "rand 0.8.6",
@@ -3597,7 +3634,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solana-account 4.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "solana-account 4.3.1 (git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.24.0)",
+ "solana-account 4.3.1 (git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.28.0)",
  "solana-account-decoder-client-types",
  "solana-address-lookup-table-interface 3.1.0",
  "solana-commitment-config",
@@ -4410,8 +4447,9 @@ dependencies = [
 [[package]]
 name = "solana-account"
 version = "4.3.1"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.24.0#4c6e2457a6d7d7930f832e8e748a7e55bbfbef73"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.28.0#fed7ef3bd80ade2c8d1a11af13c4bf83cec764d5"
 dependencies = [
+ "bincode",
  "bitflags 2.13.2",
  "serde",
  "serde_bytes",
@@ -4420,6 +4458,7 @@ dependencies = [
  "solana-instruction-error",
  "solana-pubkey 4.2.0",
  "solana-sdk-ids 3.1.0",
+ "solana-sysvar 4.1.0",
  "thiserror 2.0.21",
 ]
 
@@ -5405,6 +5444,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-precompile-error"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cafcd950de74c6c39d55dc8ca108bbb007799842ab370ef26cf45a34453c31e1"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "solana-presigner"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5685,6 +5733,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-program-runtime"
+version = "4.2.2"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.28.0#fed7ef3bd80ade2c8d1a11af13c4bf83cec764d5"
+dependencies = [
+ "base64 0.22.1",
+ "bincode",
+ "cfg-if",
+ "itertools 0.14.0",
+ "scc",
+ "serde",
+ "solana-account 4.3.1 (git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.28.0)",
+ "solana-account-info 3.1.1",
+ "solana-clock 3.1.1",
+ "solana-epoch-rewards 3.1.0",
+ "solana-epoch-schedule 3.2.0",
+ "solana-fee-structure",
+ "solana-hash 4.4.0",
+ "solana-instruction 3.4.0",
+ "solana-last-restart-slot 3.1.0",
+ "solana-loader-v3-interface 7.0.0",
+ "solana-program-entrypoint 3.1.1",
+ "solana-pubkey 4.2.0",
+ "solana-rent 4.3.0",
+ "solana-sbpf",
+ "solana-sdk-ids 3.1.0",
+ "solana-slot-hashes 3.1.0",
+ "solana-stable-layout 3.0.1",
+ "solana-svm-callback",
+ "solana-svm-feature-set",
+ "solana-svm-log-collector",
+ "solana-svm-measure",
+ "solana-svm-timings",
+ "solana-svm-transaction",
+ "solana-svm-type-overrides",
+ "solana-system-interface 3.2.0",
+ "solana-sysvar 4.1.0",
+ "solana-sysvar-id 3.1.0",
+ "solana-transaction-context 4.2.2 (git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.28.0)",
+ "thiserror 2.0.21",
+ "wincode",
+]
+
+[[package]]
 name = "solana-pubkey"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5826,9 +5917,12 @@ dependencies = [
  "byteorder",
  "combine",
  "hash32",
+ "libc",
  "log",
+ "rand 0.8.6",
  "rustc-demangle",
  "thiserror 2.0.21",
+ "winapi",
 ]
 
 [[package]]
@@ -6106,6 +6200,7 @@ dependencies = [
  "solana-hash 4.4.0",
  "solana-sdk-ids 3.1.0",
  "solana-sysvar-id 3.1.0",
+ "wincode",
 ]
 
 [[package]]
@@ -6189,10 +6284,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-svm-callback"
+version = "4.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf863c5b86e90e51c18ed08cfd8e21f9cfa60122d60d6364cde7083bf6de837c"
+dependencies = [
+ "solana-account 4.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "solana-clock 3.1.1",
+ "solana-precompile-error",
+ "solana-pubkey 4.2.0",
+]
+
+[[package]]
 name = "solana-svm-feature-set"
 version = "4.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580d385250ddc3826e5d082b221d9d1047bddcc63ee18313f14dcafb95fdcae5"
+
+[[package]]
+name = "solana-svm-log-collector"
+version = "4.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f97c2c829a06a1b3bdbad1f770891768c1f0005b322acd7c192ad92157fe525"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "solana-svm-measure"
+version = "4.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79ec1451e86552456f1e9a1cc7ffafea01ba3383d8246ba636a11cf286da9fc3"
+
+[[package]]
+name = "solana-svm-timings"
+version = "4.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e33a2692a88fabf56275bb40c39596d6e550a43f6e56b77fa6f0468e0affd977"
+dependencies = [
+ "eager",
+ "enum-iterator",
+ "solana-pubkey 4.2.0",
+]
 
 [[package]]
 name = "solana-svm-transaction"
@@ -6206,6 +6339,15 @@ dependencies = [
  "solana-sdk-ids 3.1.0",
  "solana-signature",
  "solana-transaction 4.1.6",
+]
+
+[[package]]
+name = "solana-svm-type-overrides"
+version = "4.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74a3ba41956ba930a335589eedf0784dfa4be0527ef236df8ad3996a26b5f19f"
+dependencies = [
+ "rand 0.9.4",
 ]
 
 [[package]]
@@ -6450,6 +6592,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "solana-transaction-context"
+version = "4.2.2"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.28.0#fed7ef3bd80ade2c8d1a11af13c4bf83cec764d5"
+dependencies = [
+ "solana-account 4.3.1 (git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.28.0)",
+ "solana-instruction 3.4.0",
+ "solana-instructions-sysvar 4.0.0",
+ "solana-pubkey 4.2.0",
+ "solana-rent 4.3.0",
+ "solana-sbpf",
+ "solana-sdk-ids 3.1.0",
+]
+
+[[package]]
 name = "solana-transaction-error"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6490,7 +6646,7 @@ dependencies = [
  "solana-reward-info",
  "solana-signature",
  "solana-transaction 4.1.6",
- "solana-transaction-context",
+ "solana-transaction-context 4.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "solana-transaction-error 3.3.1",
  "thiserror 2.0.21",
  "wincode",
@@ -6744,7 +6900,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -7257,8 +7413,8 @@ dependencies = [
 
 [[package]]
 name = "v42-calculator-interface"
-version = "0.23.1"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.23.1#3a5bf0c9e0582f42608f43e35c3399be9683b4e1"
+version = "0.28.0"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.28.0#fed7ef3bd80ade2c8d1a11af13c4bf83cec764d5"
 dependencies = [
  "solana-instruction 3.4.0",
  "solana-pubkey 4.2.0",

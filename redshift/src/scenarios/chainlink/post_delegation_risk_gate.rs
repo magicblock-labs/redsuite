@@ -19,6 +19,7 @@ use sdk::spl::{
     builders::{InitializeGlobalVaultBuilder, SetupAndDelegateShuttleEphemeralAtaWithMergeBuilder},
     find_rent_pda, find_shuttle_ata, find_shuttle_ephemeral_ata,
 };
+use signature::Signature;
 use signer::Signer;
 use url::Url;
 
@@ -203,6 +204,7 @@ impl PostDelegationRiskGate {
         let (shuttle_ephemeral_ata, _) =
             find_shuttle_ephemeral_ata(&owner_pk, &mint.pubkey(), SHUTTLE_ID);
         let (shuttle_ata, _) = find_shuttle_ata(&shuttle_ephemeral_ata, &mint.pubkey());
+        let record = dlp::delegation_record_pda(&shuttle_ata);
 
         // 1. Create mint, source ATA, destination ATA, and mint tokens
         let setup_ixs = vec![
@@ -246,10 +248,9 @@ impl PostDelegationRiskGate {
             validator: Some(er_identity),
         }
         .instruction();
-        self.base.submit_and_confirm_with(&fee_payer, &[&owner], &[shuttle_ix]).await?;
-
-        // Verify shuttle ATA delegation record exists on base chain
-        ensure!(self.delegation_record_exists(&shuttle_ata).await?);
+        let signature =
+            self.base.submit_and_confirm_with(&fee_payer, &[&owner], &[shuttle_ix]).await?;
+        self.check_delegation_created(&signature, &record).await?;
 
         // 5. Wait for the risk server query
         wait::on_change(
@@ -286,7 +287,7 @@ impl PostDelegationRiskGate {
             self.base
                 .api()
                 .await_query("high-risk shuttle undelegates", async || {
-                    let exists = self.delegation_record_exists(&shuttle_ata).await?;
+                    let exists = self.base.account(&record).await?.is_some();
                     Ok(wait::when(!exists, exists))
                 })
                 .await?;
@@ -323,8 +324,23 @@ impl PostDelegationRiskGate {
         Ok(spl::token_balance(self.private.ctx(), ata).await?.unwrap_or(0))
     }
 
-    async fn delegation_record_exists(&self, delegated_account: &Pubkey) -> Result<bool> {
-        let record_pda = dlp::delegation_record_pda(delegated_account);
-        Ok(self.base.account(&record_pda).await?.is_some())
+    async fn check_delegation_created(&self, signature: &Signature, record: &Pubkey) -> Result<()> {
+        // Rescue can close the record before a live account read observes it.
+        let tx = self.base.api().await_transaction(signature).await?;
+        let decoded = tx.transaction.transaction.decode().context("decoding shuttle setup")?;
+        let index = decoded
+            .message
+            .static_account_keys()
+            .iter()
+            .position(|key| key == record)
+            .context("delegation record missing from shuttle setup")?;
+        let meta = transaction_meta(&tx)?;
+        ensure!(
+            meta.err.is_none()
+                && meta.pre_balances.get(index) == Some(&0)
+                && meta.post_balances.get(index).is_some_and(|balance| *balance > 0),
+            "shuttle setup {signature} did not create delegation record {record}"
+        );
+        Ok(())
     }
 }
