@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use account::Account;
 use anyhow::{bail, ensure, Context};
@@ -7,10 +7,11 @@ use keypair::Keypair;
 use pubkey::Pubkey;
 
 use redsuite_core::{
+    api::transaction_meta,
     prep,
     programs::{content_hash, CellId, Task, MAGIC, REDSHIFT},
     rpc_types::response::TransactionError,
-    topology, BaseCtx, ChainCtx, ErCtx, Result, Scenario,
+    topology, wait, BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
 use signer::Signer;
 use solana_instruction_error::InstructionError;
@@ -20,6 +21,7 @@ use crate::PAYER_LAMPORTS;
 const TASK_INTERVAL_MS: i64 = 100;
 const CANCEL_INTERVAL_MS: i64 = 60_000;
 const SCHEDULER_PROGRAM: Pubkey = topology::HYDRA_EPHEMERAL_ID;
+const LEDGER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Independent task authority and signed cell used to detect cross-authority task-ID collisions.
 struct Actor {
@@ -178,30 +180,20 @@ impl ScheduledTaskLifecycle {
 
     /// Requires full validator-sponsor reimbursement and replacement of a cancelled task ID.
     async fn test_sponsor_refund(&self) -> Result<()> {
-        self.er
-            .submit_and_confirm(
-                &self.actor.payer,
-                &[REDSHIFT.batch().add(&[self.actor.cell], 0).build()],
-            )
-            .await?;
-        let before = self.sponsor_balance().await?;
         let original = self.actor.submit_schedule(&self.er, 109, CANCEL_INTERVAL_MS, 3).await?;
-        let funded = self.sponsor_balance().await?;
-        ensure!(funded < before);
-        let mut sponsor = self.er.api().watch_accounts(&[self.er.identity()]).await?;
+        self.await_sponsor_delta(
+            "task creation charges the validator identity",
+            109,
+            |delta| delta < 0,
+        )
+        .await?;
         self.actor.cancel(&self.er, 109).await?;
-        sponsor
-            .until(
-                "cancellation refunds the validator identity in full",
-                |accounts| {
-                    ensure!(
-                        accounts[0].as_ref().context("validator identity missing")?.lamports
-                            == before
-                    );
-                    Ok(())
-                },
-            )
-            .await?;
+        self.await_sponsor_delta(
+            "cancellation refunds the validator identity in full",
+            109,
+            |delta| delta == 0,
+        )
+        .await?;
         ensure!(self.actor.count(&self.er).await? == 0);
         let replacement =
             self.actor.submit_schedule(&self.er, 109, 2 * CANCEL_INTERVAL_MS, 2).await?;
@@ -222,12 +214,37 @@ impl ScheduledTaskLifecycle {
         Ok(())
     }
 
-    async fn sponsor_balance(&self) -> Result<u64> {
-        Ok(self
-            .er
-            .account(&self.er.identity())
-            .await?
-            .context("the validator identity is missing on the ER")?
-            .lamports)
+    async fn await_sponsor_delta(
+        &self,
+        what: &str,
+        task_id: i64,
+        expected: impl Fn(i128) -> bool,
+    ) -> Result<()> {
+        let api = self.er.api();
+        let identity = self.er.identity();
+        wait::retry(what, LEDGER_TIMEOUT, async || {
+            let mut delta = 0;
+            for signature in api.get_signatures_for_address(&self.actor.address(task_id), 8).await?
+            {
+                let tx =
+                    api.get_transaction(&signature).await?.context("crank transaction missing")?;
+                let meta = transaction_meta(&tx)?;
+                let message = tx
+                    .transaction
+                    .transaction
+                    .decode()
+                    .context("undecodable crank transaction")?
+                    .message;
+                if let Some(index) =
+                    message.static_account_keys().iter().position(|key| *key == identity)
+                {
+                    delta += i128::from(meta.post_balances[index])
+                        - i128::from(meta.pre_balances[index]);
+                }
+            }
+            ensure!(expected(delta), "validator identity delta {delta}");
+            Ok(())
+        })
+        .await
     }
 }
