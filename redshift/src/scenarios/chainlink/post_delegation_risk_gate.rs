@@ -280,8 +280,7 @@ impl PostDelegationRiskGate {
                         Ok(())
                     })
                     .await?;
-            } else {
-                ensure!(self.er_token_amount(&destination_ata).await? == 0);
+                return Ok(());
             }
         } else {
             self.base
@@ -292,8 +291,8 @@ impl PostDelegationRiskGate {
                 })
                 .await?;
             ensure!(self.merge_attempt(&shuttle_ata, &destination_ata).await?.is_none());
-            ensure!(self.er_token_amount(&destination_ata).await? == 0);
         }
+        ensure!(self.er_token_amount(&destination_ata).await? == 0);
         Ok(())
     }
 

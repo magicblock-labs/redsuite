@@ -78,11 +78,13 @@ impl AccountReadsDuringResize {
         phase: &str,
     ) -> Result<()> {
         // Fetching an image of the right size can still return a read-only mirror.
-        self.er
-            .await_delegated(&self.payer.pubkey(), "resize payer is delegated")
-            .await?;
-        for address in addresses {
-            self.er.await_delegated(address, "resize cell is delegated").await?;
+        for address in std::iter::once(self.payer.pubkey()).chain(addresses.iter().copied()) {
+            self.er
+                .await_delegated(
+                    &address,
+                    &format!("resize account {address} is delegated {phase}"),
+                )
+                .await?;
         }
         self.check_sizes(addresses, sizes, phase).await?;
 

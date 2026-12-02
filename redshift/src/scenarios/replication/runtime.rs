@@ -15,7 +15,7 @@ use ledger::{
     request::{ReadRequest, RequestPayload},
     Ledger,
 };
-use nucleus::shutdown::ShutdownManager;
+use nucleus::{ledger::ACCOUNTSDB_SNAPSHOT_FILE, shutdown::ShutdownManager};
 use pubkey::Pubkey;
 use redsuite_core::{
     api::transaction_meta,
@@ -218,11 +218,10 @@ pub(super) async fn inspect(
 ) -> Result<()> {
     let (temp, accounts) = stop_and_copy(verifier, true).await?;
     async {
-        {
-            let db = accountsdb::AccountsDB::new(accounts)?;
-            db.validate()?;
-            check_images(&db, expected)?;
-        }
+        let db = accountsdb::AccountsDB::new(accounts)?;
+        db.validate()?;
+        check_images(&db, expected)?;
+        drop(db);
         check_transactions(&temp.path().join("ledger"), signatures).await
     }
     .with_subscriber(tracing::subscriber::NoSubscriber::default())
@@ -290,7 +289,8 @@ async fn stop_and_copy(verifier: &mut Verifier, with_ledger: bool) -> Result<(Te
         if let Some(ledger) = ledger {
             let destination = temp.path().join("ledger");
             // The reader needs indexes and ledger records, not snapshot archives.
-            let options = clonetree::Options::new().glob("!superblock-*/accountsdb.tar.zst*");
+            let options = clonetree::Options::new()
+                .glob(format!("!superblock-*/{ACCOUNTSDB_SNAPSHOT_FILE}*"));
             clonetree::clone_tree(&ledger, &destination, &options)?;
             if let Ok(relative) = accounts.strip_prefix(&ledger) {
                 return Ok((temp, destination.join(relative)));

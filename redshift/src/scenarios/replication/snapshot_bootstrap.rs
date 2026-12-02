@@ -2,14 +2,13 @@ use std::{
     env,
     fs::{self, File},
     io::BufReader,
-    ops::ControlFlow::{Break, Continue},
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
 };
 
 use accountsdb::AccountsDB;
-use anyhow::{anyhow, ensure, Context};
+use anyhow::{ensure, Context};
 use engine_account::{AccountMode, AccountSharedData, ReadableAccount};
 use ledger::schema::{blockstore, BlockstoreEntry};
 use magicblock_config::{
@@ -132,12 +131,13 @@ impl SnapshotBootstrap {
         )
         .await?;
         let storage = er.storage_dir().await?;
-        wait::retry(
-            "first completed snapshot after import",
-            TIMEOUT,
-            async || topology::latest_snapshot(&storage)?.context("snapshot unavailable"),
-        )
-        .await?;
+        er.api()
+            .await_query("first completed snapshot after import", async || {
+                Ok(wait::check(
+                    topology::latest_snapshot(&storage)?.context("snapshot unavailable"),
+                ))
+            })
+            .await?;
         initial_anchor(&storage)?;
 
         // Freeze completed archives so the following write must arrive through replay.
@@ -246,17 +246,16 @@ async fn imported_fixture(er: &ErCtx, written_at: u64, expected: &Images) -> Res
             "completed snapshot containing the fixture write",
             async || {
                 // Publication can lag capture, so inspect the archived slot rather than the live head.
-                if let Some((id, archive)) =
-                    topology::latest_snapshot(&storage)?.filter(|(id, _)| *id > checked_id)
-                {
-                    checked_id = id;
-                    if let Some(fixture) = non_genesis(&archive, written_at, expected)? {
-                        return Ok(Break(fixture));
+                let fixture = match topology::latest_snapshot(&storage)? {
+                    Some((id, archive)) if id > checked_id => {
+                        checked_id = id;
+                        non_genesis(&archive, written_at, expected)?
                     }
-                }
-                Ok(Continue(anyhow!(
-                    "no completed snapshot after slot {written_at}"
-                )))
+                    _ => None,
+                };
+                Ok(wait::check(fixture.with_context(|| {
+                    format!("no completed snapshot after slot {written_at}")
+                })))
             },
         )
         .await
@@ -265,10 +264,11 @@ async fn imported_fixture(er: &ErCtx, written_at: u64, expected: &Images) -> Res
 fn non_genesis(archive: &Path, written_at: u64, expected: &Images) -> Result<Option<TempDir>> {
     tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
         let copy = tempfile::tempdir()?;
-        tar::Archive::new(zstd::Decoder::new(fs::File::open(archive)?)?)
+        tar::Archive::new(zstd::Decoder::new(File::open(archive)?)?)
             .unpack(AccountsDB::directory(copy.path()))?;
         let source = AccountsDB::new(copy.path())?;
-        if source.slot() <= written_at {
+        let slot = source.slot();
+        if slot <= written_at {
             return Ok(None);
         }
         runtime::check_images(&source, expected)?;
@@ -280,11 +280,10 @@ fn non_genesis(archive: &Path, written_at: u64, expected: &Images) -> Result<Opt
             .context("snapshot SlotHashes missing")?;
         let hashes: SlotHashes = bincode::deserialize(&hashes)?;
         ensure!(
-            source.slot() > 0
-                && hashes
-                    .slot_hashes()
-                    .first()
-                    .is_some_and(|(slot, hash)| *slot > 0 && *hash != Default::default()),
+            hashes
+                .slot_hashes()
+                .first()
+                .is_some_and(|(slot, hash)| *slot > 0 && *hash != Default::default()),
             "fixture has no nonzero hash-chain anchor"
         );
         let mut owners = topology::local_account_owners().to_vec();
@@ -302,7 +301,7 @@ fn non_genesis(archive: &Path, written_at: u64, expected: &Images) -> Result<Opt
         let temp = tempfile::tempdir()?;
         let db = AccountsDB::new(temp.path())?;
         db.store(&entries)?;
-        db.set_slot(source.slot())?;
+        db.set_slot(slot)?;
         db.advance_chain_slot(source.chain_slot());
         db.flush(true)?;
         ensure!(db.superblock() == 0 && db.transactions() == 0);
