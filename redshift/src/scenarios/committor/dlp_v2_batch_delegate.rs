@@ -18,7 +18,7 @@ use transaction::versioned::VersionedTransaction;
 
 use super::v2::{print_base_logs, print_dlp_cu};
 
-const BATCH_SIZES: [usize; 4] = [5, 10, 16, 20];
+const BATCH_SIZES: [usize; 5] = [1, 5, 10, 16, 20];
 const COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
 const LOOKUP_TABLE_EXTEND_SIZE: usize = 20;
 

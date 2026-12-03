@@ -1,4 +1,4 @@
-use delegation_program_interface as dpi;
+use delegation_program_interface::{self as dpi, RETURN_DELEGATED_ACCOUNT_DISCRIMINATOR};
 use instruction::Instruction as SolanaInstruction;
 use pubkey::Pubkey;
 use sdk::{
@@ -26,6 +26,9 @@ use crate::{CellHeader, CellId, HashState, Instruction, Operation, UndelegationO
 mod settlement;
 
 pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> ProgramResult {
+    if let Some(data) = data.strip_prefix(&RETURN_DELEGATED_ACCOUNT_DISCRIMINATOR) {
+        return return_delegated_account(program_id, accounts, data);
+    }
     if let Some(data) = data.strip_prefix(&EXTERNAL_UNDELEGATE_DISCRIMINATOR) {
         return undelegate(program_id, accounts, data);
     }
@@ -494,33 +497,41 @@ fn undelegate(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pro
         Configuration::default().with_length_encoding::<u32>(),
     )
     .map_err(|_| ProgramError::InvalidInstructionData)?;
-    if cell.owner == program_id {
-        // DLP v2 returns the allocated cell to its owner before invoking the callback.
-        if !buffer.is_signer || !payer.is_signer {
-            return Err(ProgramError::MissingRequiredSignature);
-        }
-        if buffer.owner != &dpi::id() || system.key != &sdk_ids::system_program::ID {
-            return Err(ProgramError::IncorrectProgramId);
-        }
-        let bytes = buffer.try_borrow_data()?;
-        let id = CellHeader::try_decode(&bytes).map_err(|_| ProgramError::InvalidAccountData)?.id;
-        let index = id.index.to_le_bytes();
-        if buffer.key != &dpi::undelegate_buffer_pda(cell.key).0
-            || cell.key != &id.pda(program_id).0
-            || !seeds
-                .iter()
-                .map(Vec::as_slice)
-                .eq([CellId::SEED, id.authority.as_ref(), &index])
-        {
-            return Err(ProgramError::InvalidSeeds);
-        }
-        if cell.data_len() != bytes.len() {
-            return Err(ProgramError::InvalidAccountData);
-        }
-        cell.try_borrow_mut_data()?.copy_from_slice(&bytes);
-    } else {
-        undelegate_account(cell, program_id, buffer, payer, system, seeds)?;
+    undelegate_account(cell, program_id, buffer, payer, system, seeds)?;
+    let state = CellHeader::try_decode(&cell.try_borrow_data()?)
+        .map_err(|_| ProgramError::InvalidAccountData)?;
+    if state.undelegation == UndelegationOutcome::Reject {
+        return Err(ProgramError::Custom(111));
     }
+    Ok(())
+}
+
+fn return_delegated_account(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    data: &[u8],
+) -> ProgramResult {
+    let [cell, delegation_state, ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let [state_bump] = data else {
+        return Err(ProgramError::InvalidInstructionData);
+    };
+    if cell.owner != program_id
+        || !cell.is_writable
+        || !delegation_state.is_signer
+        || delegation_state.owner != &dpi::id()
+        || delegation_state.key != &dpi::delegation_state_pda_from_bump(cell.key, *state_bump)
+    {
+        return Err(ProgramError::InvalidAccountData);
+    }
+
+    let bytes = delegation_state.try_borrow_data()?;
+    if cell.data_len() != bytes.len() {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    cell.try_borrow_mut_data()?.copy_from_slice(&bytes);
+
     let state = CellHeader::try_decode(&cell.try_borrow_data()?)
         .map_err(|_| ProgramError::InvalidAccountData)?;
     if state.undelegation == UndelegationOutcome::Reject {

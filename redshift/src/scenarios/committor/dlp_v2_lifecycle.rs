@@ -78,7 +78,7 @@ impl PrivateErScenario for DlpV2Lifecycle {
                     REDSHIFT.id(),
                     self.cluster,
                     self.payer.pubkey(),
-                )?],
+                )],
             )
             .await?;
         print_dlp_cu(&self.base, &["Undelegate"], &[undelegate]).await?;
