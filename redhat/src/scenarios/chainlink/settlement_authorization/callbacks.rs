@@ -179,7 +179,7 @@ impl SettlementAuthorization {
         &self,
         cell: Pubkey,
         previous: &[Signature],
-        error: Option<TransactionError>,
+        error: Option<InstructionError>,
     ) -> Result<()> {
         wait::retry(
             "retained callback outcome",
@@ -195,19 +195,20 @@ impl SettlementAuthorization {
                     let Some(transaction) = record.transaction.transaction.decode() else {
                         continue;
                     };
-                    if !transaction.message.instructions().iter().any(|instruction| {
-                        transaction
-                            .message
-                            .static_account_keys()
-                            .get(instruction.program_id_index as usize)
+                    let message = &transaction.message;
+                    let keys = message.static_account_keys();
+                    let Some(index) = message.instructions().iter().position(|ix| {
+                        keys.get(usize::from(ix.program_id_index))
                             == Some(&magic_api::CALLBACK_PROGRAM_ID)
-                    }) {
+                    }) else {
                         continue;
-                    }
-                    let expected = error.clone().map(Into::into);
+                    };
+                    let index = u8::try_from(index)?;
+                    let expected =
+                        error.clone().map(|err| TransactionError::InstructionError(index, err));
                     let meta = transaction_meta(&record)?;
                     ensure!(
-                        meta.err == expected,
+                        meta.err == expected.clone().map(Into::into),
                         "callback record {signature}: {:?} against {expected:?}",
                         meta.err
                     );
@@ -217,7 +218,7 @@ impl SettlementAuthorization {
                         .get_signature_status(&signature)
                         .await?
                         .context("callback terminal status missing")?;
-                    ensure!(status.slot == record.slot && status.err == error);
+                    ensure!(status.slot == record.slot && status.err == expected);
                     return Ok(());
                 }
                 anyhow::bail!("callback execution record missing")
@@ -690,9 +691,7 @@ impl SettlementAuthorization {
         self.callback_record(
             cell,
             &previous,
-            padding.map(|_| {
-                TransactionError::InstructionError(1, InstructionError::InvalidInstructionData)
-            }),
+            padding.map(|_| InstructionError::InvalidInstructionData),
         )
         .await?;
         if padding.is_none() {
