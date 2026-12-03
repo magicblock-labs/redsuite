@@ -6,6 +6,7 @@ use pubkey::Pubkey;
 use redsuite_core::{
     netfault::{Faults, Selector, Transport},
     programs::{CellHeader, CellId, SettlementMode, REDLINE},
+    receipt,
     topology::RestartConfig,
     wait, BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
@@ -18,11 +19,17 @@ use crate::{program::DELEGATION_PROGRAM_ID, ACCOUNT_SPACE, PAYER_LAMPORTS};
 const INTERCEPT_TIMEOUT: Duration = Duration::from_secs(60);
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(90);
 const REDELEGATE_TIMEOUT: Duration = Duration::from_secs(60);
+const RETRY_TIMEOUT: Duration = Duration::from_secs(300);
+const RUNTIME_ATTEMPTS: usize = 3;
 const HIDDEN: &str = "notification hidden by redsuite";
+const INVALID_PARAMS: i64 = -32602;
+const TOO_LARGE: &str = "base64 encoded too large";
+const REFUSED: &str = "follow-up refused by redsuite";
 
 /// Checks pending lockout and discovery of completed undelegation after transport recovery.
 /// The account is rewritten on base after ownership returns, then redelegated
-/// to prove new-session progress.
+/// to prove new-session progress. A split settlement whose follow-up is refused
+/// must finish from its recorded commit, both at runtime and after restart.
 pub struct UndelegationRecovery {
     base: Rc<BaseCtx>,
     er: ErCtx,
@@ -57,11 +64,14 @@ impl Scenario for UndelegationRecovery {
         Ok(Self { base, er, payer })
     }
 
-    /// Applies the same lockout/discovery oracle to reconnect and restart recovery.
+    /// Applies the same lockout/discovery oracle to reconnect and restart recovery,
+    /// then recovers refused follow-ups.
     async fn run(self) -> Result<()> {
         let faults = self.er.faults()?;
         self.recover(&faults, 1, Recovery::Reconnect).await?;
         self.recover(&faults, 2, Recovery::Restart).await?;
+        self.follow_up(&faults, 3, false).await?;
+        self.follow_up(&faults, 4, true).await?;
 
         Ok(())
     }
@@ -244,6 +254,66 @@ impl UndelegationRecovery {
         )
         .await?;
         self.redelegate_and_write(&account, seed, value(case, 6)).await?;
+        Ok(())
+    }
+
+    async fn follow_up(&self, faults: &Faults, seed: u8, restart: bool) -> Result<()> {
+        let case = u64::from(seed);
+        let account = self
+            .base
+            .cells(REDLINE, &self.payer)
+            .create_delegated(ACCOUNT_SPACE, self.er.identity(), seed)
+            .await?;
+        self.er.await_clones(&[account], ACCOUNT_SPACE as usize).await?;
+        let snapshot = write_snapshot(&self.er, &self.payer, value(case, 1), &account).await?;
+
+        let sends = Selector::method("sendTransaction").http().request().account(&account);
+        let combined = faults.intercept(sends.clone());
+        let settlement = self
+            .er
+            .cells(REDLINE, &self.payer)
+            .settle(case, &[account], SettlementMode::Undelegate)
+            .await?;
+        let target = receipt::scheduled_receipt_target(self.er.api(), &settlement).await?;
+        let commit = faults.intercept(sends.clone());
+        combined.wait(INTERCEPT_TIMEOUT).await?.reject_with(INVALID_PARAMS, TOO_LARGE);
+        let commit = commit.wait(INTERCEPT_TIMEOUT).await?;
+        let committed = commit.operation.signature()?;
+        let refusal = faults.reject(sends, REFUSED);
+        commit.release();
+        refusal.wait_hit(INTERCEPT_TIMEOUT).await?;
+        if restart {
+            wait::retry(
+                "the worker retries the refused follow-up",
+                RETRY_TIMEOUT,
+                async || {
+                    ensure!(refusal.hits() >= RUNTIME_ATTEMPTS);
+                    Ok(())
+                },
+            )
+            .await?;
+            refusal.remove();
+            let timing = self.er.restart(RestartConfig::default()).await?;
+            ensure!(timing.exit_code == Some(0));
+        } else {
+            refusal.remove();
+        }
+        wait::retry(
+            "the recovered follow-up undelegates the account",
+            RETRY_TIMEOUT,
+            async || {
+                let on_base =
+                    self.base.account(&account).await?.context("account vanished from base")?;
+                ensure!(on_base.owner == crate::program::id());
+                ensure!(on_base.data == snapshot);
+                Ok(())
+            },
+        )
+        .await?;
+
+        let receipt = receipt::fetch_receipt_for_target(self.er.api(), target).await?;
+        receipt.check_success("follow-up recovery")?;
+        ensure!(matches!(receipt.base_signatures.as_slice(), [commit, _] if *commit == committed));
         Ok(())
     }
 }
