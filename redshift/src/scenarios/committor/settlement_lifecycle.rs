@@ -10,6 +10,7 @@ use redsuite_core::{
     programs::{CellHeader, CellId, SettlementMode, UndelegationOutcome, MAGIC, REDSHIFT},
     receipt::{self, CommitReceipt},
     rpc_types::response::TransactionError,
+    transport::NETWORK_TIMEOUT,
     wait, BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
 use signature::Signature;
@@ -445,26 +446,57 @@ impl SettlementLifecycle {
                     .build()],
             )
             .await?;
-        self.er.check_commit(self.base.as_ref(), &signature, &[pda], true).await?;
-
+        let target = receipt::scheduled_receipt_target(self.er.api(), &signature).await?;
         self.base
             .api()
             .await_accounts(&[pda], "the rejection policy settles on base", |accounts| {
-                ensure!(matches!(
-                    accounts[0].as_ref(),
-                    Some(acc)
-                        if CellHeader::try_decode(&acc.data).ok().map(|cell| cell.undelegation)
-                            == Some(UndelegationOutcome::Reject)
-                ));
+                let cell = accounts[0].as_ref().context("missing delegated cell")?;
+                ensure!(cell.owner == DELEGATION_PROGRAM_ID);
+                ensure!(
+                    CellHeader::try_decode(&cell.data)?.undelegation == UndelegationOutcome::Reject
+                );
                 Ok(())
             })
             .await?;
-        let on_base = self
-            .base
-            .account(&pda)
-            .await?
-            .context("the pda is not on base after the patched commit")?;
-        ensure!(on_base.owner == DELEGATION_PROGRAM_ID);
+
+        let completed = wait::retry(
+            "refused undelegation outcome",
+            NETWORK_TIMEOUT,
+            async || {
+                if let Some(completed) =
+                    receipt::receipt_for_target_if_present(self.er.api(), target).await?
+                {
+                    return Ok(Some(completed));
+                }
+                let receipt::ReceiptTarget::Outbox { address, .. } = target else {
+                    anyhow::bail!("waiting for the settlement receipt");
+                };
+                let attempts = self.base.api().get_signatures_for_address(&pda, 2).await?;
+                let statuses = self.base.api().get_signature_statuses(&attempts).await?;
+                let errors = statuses.iter().flatten().filter_map(|status| status.err.as_ref());
+                let refusals = errors
+                    .filter(|err| {
+                        matches!(
+                            err,
+                            TransactionError::InstructionError(_, InstructionError::Custom(111))
+                        )
+                    })
+                    .count();
+                ensure!(
+                    refusals == 2,
+                    "expected two rejected undelegations, found {refusals}"
+                );
+                let outbox = self.er.account(&address).await?.context("missing recovery outbox")?;
+                ensure!(outbox.owner == magic_api::OUTBOX_INTENT_PROGRAM_ID);
+                Ok(None)
+            },
+        )
+        .await?;
+        if let Some(completed) = completed {
+            completed.check_success("refused undelegation")?;
+            completed.check_accounts(&[pda], true)?;
+            completed.confirm(self.base.api()).await?;
+        }
 
         let error = self
             .er
