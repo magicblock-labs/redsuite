@@ -21,7 +21,6 @@ pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub const TRANSACTIONS: &str = "engine_ledger_transactions";
 pub(super) const BLOCKS: &str = "engine_ledger_blocks";
-pub(super) const SUPERBLOCKS: &str = "engine_ledger_superblocks";
 const STATE_MISMATCHES: &str = "engine_replicator_client_state_mismatches";
 const CLIENT_SNAPSHOTS: &str =
     r#"engine_replicator_operation_duration_micros_count{op="client_stage_snapshot"}"#;

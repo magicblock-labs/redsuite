@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
 };
@@ -11,6 +11,11 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use engine_account::{AccountMode, ReadableAccount, StateFlags};
 use json::{json, JsonValueTrait, Value};
 use keypair::Keypair;
+use ledger::{
+    request::{ReadRequest, RequestPayload},
+    Ledger,
+};
+use nucleus::{ledger::ACCOUNTSDB_SNAPSHOT_FILE, shutdown::ShutdownManager};
 use pubkey::Pubkey;
 use redsuite_core::{
     api::transaction_meta,
@@ -18,7 +23,7 @@ use redsuite_core::{
     programs::REDLINE,
     random,
     topology::{RestartConfig, Verifier},
-    wait, BaseCtx, ChainCtx, ErCtx, Result,
+    BaseCtx, ChainCtx, ErCtx, Result,
 };
 use signature::Signature;
 use signer::Signer;
@@ -26,8 +31,6 @@ use solana_rent::Rent;
 use tempfile::TempDir;
 use tokio::task;
 use tracing::instrument::WithSubscriber;
-
-use super::observations::SUPERBLOCKS;
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const RENT: Pubkey = sdk_ids::sysvar::rent::ID;
@@ -207,26 +210,6 @@ fn rent_rule(faults: &Faults, rent: &Rent) -> Result<RuleHandle> {
     ))
 }
 
-pub(super) async fn next_snapshot(er: &ErCtx) -> Result<PathBuf> {
-    let storage = er.storage_dir().await?;
-    let head = er
-        .scrape_metrics()
-        .await?
-        .get(SUPERBLOCKS)
-        .context("leader superblock metric missing")?;
-    wait::retry(
-        "the next complete replication snapshot",
-        TIMEOUT,
-        async || {
-            let (id, archive) = redsuite_core::topology::latest_snapshot(&storage)?
-                .context("snapshot unavailable")?;
-            ensure!(id as f64 >= head);
-            Ok(archive)
-        },
-    )
-    .await
-}
-
 /// Inspects account images and transaction records from the same stopped verifier.
 pub(super) async fn inspect(
     verifier: &mut Verifier,
@@ -238,31 +221,43 @@ pub(super) async fn inspect(
         let db = accountsdb::AccountsDB::new(accounts)?;
         db.validate()?;
         check_images(&db, expected)?;
-        let storage = temp.path().join("ledger");
-        let mut shutdown = nucleus::shutdown::ShutdownManager::default();
-        let ledger = ledger::Ledger::init(storage, u64::MAX, &mut shutdown)?;
-        let checked = async {
-            for &(signature, slot) in signatures {
-                let (request, response) = ledger::request::RequestPayload::new(signature);
-                ledger
-                    .reader
-                    .send_async(ledger::request::ReadRequest::TransactionStatus(request))
-                    .await?;
-                let status =
-                    response.recv_timeout().await??.context("follower transaction missing")?;
-                ensure!(
-                    status.slot == slot && status.result.is_ok(),
-                    "follower execution differs for {signature}"
-                );
-            }
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        shutdown.terminate().await;
-        checked
+        drop(db);
+        check_transactions(&temp.path().join("ledger"), signatures).await
     }
     .with_subscriber(tracing::subscriber::NoSubscriber::default())
     .await
+    .with_context(|| format!("inspecting stopped verifier `{}`", verifier.label()))
+}
+
+async fn check_transactions(storage: &Path, signatures: &[(Signature, u64)]) -> Result<()> {
+    let mut shutdown = ShutdownManager::default();
+    let checked: Result<()> = async {
+        let ledger = Ledger::init(storage, u64::MAX, &mut shutdown).context("opening ledger copy")?;
+        for &(signature, slot) in signatures {
+            let (request, response) = RequestPayload::new(signature);
+            ledger.reader.send_async(ReadRequest::TransactionStatus(request)).await?;
+            let status = response
+                .recv_timeout()
+                .await??
+                .with_context(|| format!("follower transaction {signature} missing"))?;
+            ensure!(
+                status.slot == slot && status.result.is_ok(),
+                "follower execution differs for {signature}: expected success at slot {slot}, got {:?} at slot {}",
+                status.result,
+                status.slot
+            );
+        }
+        Ok(())
+    }
+    .await;
+    // Closing the handle's queues stops the ledger workers before we join them.
+    let reason = shutdown.terminate().await;
+    checked?;
+    ensure!(
+        reason.exit_code() == 0,
+        "ledger inspection shutdown failed: {reason:?}"
+    );
+    Ok(())
 }
 
 pub(super) async fn inspect_delegated(
@@ -293,7 +288,10 @@ async fn stop_and_copy(verifier: &mut Verifier, with_ledger: bool) -> Result<(Te
         let temp = tempfile::tempdir()?;
         if let Some(ledger) = ledger {
             let destination = temp.path().join("ledger");
-            clonetree::clone_tree(&ledger, &destination, &Default::default())?;
+            // The reader needs indexes and ledger records, not snapshot archives.
+            let options = clonetree::Options::new()
+                .glob(format!("!superblock-*/{ACCOUNTSDB_SNAPSHOT_FILE}*"));
+            clonetree::clone_tree(&ledger, &destination, &options)?;
             if let Ok(relative) = accounts.strip_prefix(&ledger) {
                 return Ok((temp, destination.join(relative)));
             }

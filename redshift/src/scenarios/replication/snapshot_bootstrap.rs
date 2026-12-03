@@ -1,5 +1,7 @@
 use std::{
-    env, fs,
+    env,
+    fs::{self, File},
+    io::BufReader,
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -20,6 +22,7 @@ use redsuite_core::{
     wait, BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
 use solana_slot_hashes::SlotHashes;
+use tempfile::TempDir;
 use tokio::{process::Command, time};
 use v42_calculator_interface::{builder::Expr, ID as CALCULATOR};
 
@@ -95,17 +98,17 @@ impl SnapshotBootstrap {
             &[LABEL],
             0,
         ));
-        er.submit_and_confirm(&payer, &[Expr::lit(VALUE).compose(SCRATCH, &[])]).await?;
+        let signature =
+            er.submit_and_confirm(&payer, &[Expr::lit(VALUE).compose(SCRATCH, &[])]).await?;
+        let written_at = er.api().await_transaction(&signature).await?.slot;
         let expected = self.fixture.images(&ACCOUNTS).await?;
         ensure!(expected[&SCRATCH].0.data == VALUE.to_le_bytes());
-        let archive = runtime::next_snapshot(er).await?;
-        let fixture = non_genesis(&archive, &expected)?;
+        let fixture = imported_fixture(er, written_at, &expected).await?;
 
         // Import authoritative state without importing the producer's ledger or counters.
         self.restart(
             &expected,
             RestartConfig {
-                reset: true,
                 before_start: Box::new(move |params| {
                     for path in
                         [&params.engine.accountsdb.directory, &params.engine.ledger.directory]
@@ -127,8 +130,14 @@ impl SnapshotBootstrap {
             },
         )
         .await?;
-        runtime::next_snapshot(er).await?;
         let storage = er.storage_dir().await?;
+        er.api()
+            .await_query("first completed snapshot after import", async || {
+                Ok(wait::check(
+                    topology::latest_snapshot(&storage)?.context("snapshot unavailable"),
+                ))
+            })
+            .await?;
         initial_anchor(&storage)?;
 
         // Freeze completed archives so the following write must arrive through replay.
@@ -229,12 +238,39 @@ impl SnapshotBootstrap {
     }
 }
 
-fn non_genesis(archive: &Path, expected: &Images) -> Result<tempfile::TempDir> {
+async fn imported_fixture(er: &ErCtx, written_at: u64, expected: &Images) -> Result<TempDir> {
+    let storage = er.storage_dir().await?;
+    let mut checked_id = 0;
+    er.api()
+        .await_query(
+            "completed snapshot containing the fixture write",
+            async || {
+                // Publication can lag capture, so inspect the archived slot rather than the live head.
+                let fixture = match topology::latest_snapshot(&storage)? {
+                    Some((id, archive)) if id > checked_id => {
+                        checked_id = id;
+                        non_genesis(&archive, written_at, expected)?
+                    }
+                    _ => None,
+                };
+                Ok(wait::check(fixture.with_context(|| {
+                    format!("no completed snapshot after slot {written_at}")
+                })))
+            },
+        )
+        .await
+}
+
+fn non_genesis(archive: &Path, written_at: u64, expected: &Images) -> Result<Option<TempDir>> {
     tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
         let copy = tempfile::tempdir()?;
-        tar::Archive::new(zstd::Decoder::new(fs::File::open(archive)?)?)
+        tar::Archive::new(zstd::Decoder::new(File::open(archive)?)?)
             .unpack(AccountsDB::directory(copy.path()))?;
         let source = AccountsDB::new(copy.path())?;
+        let slot = source.slot();
+        if slot <= written_at {
+            return Ok(None);
+        }
         runtime::check_images(&source, expected)?;
         let hashes = source
             .loader()
@@ -244,11 +280,10 @@ fn non_genesis(archive: &Path, expected: &Images) -> Result<tempfile::TempDir> {
             .context("snapshot SlotHashes missing")?;
         let hashes: SlotHashes = bincode::deserialize(&hashes)?;
         ensure!(
-            source.slot() > 0
-                && hashes
-                    .slot_hashes()
-                    .first()
-                    .is_some_and(|(slot, hash)| *slot > 0 && *hash != Default::default()),
+            hashes
+                .slot_hashes()
+                .first()
+                .is_some_and(|(slot, hash)| *slot > 0 && *hash != Default::default()),
             "fixture has no nonzero hash-chain anchor"
         );
         let mut owners = topology::local_account_owners().to_vec();
@@ -266,19 +301,20 @@ fn non_genesis(archive: &Path, expected: &Images) -> Result<tempfile::TempDir> {
         let temp = tempfile::tempdir()?;
         let db = AccountsDB::new(temp.path())?;
         db.store(&entries)?;
-        db.set_slot(source.slot())?;
+        db.set_slot(slot)?;
         db.advance_chain_slot(source.chain_slot());
         db.flush(true)?;
         ensure!(db.superblock() == 0 && db.transactions() == 0);
         runtime::check_images(&db, expected)?;
-        Ok(temp)
+        Ok(Some(temp))
     })
 }
 
 fn initial_anchor(storage: &Path) -> Result<()> {
     // This sealed prefix must remain available when the empty verifier connects.
-    let bytes = fs::read(storage.join("superblock-000000001/blockstore.db"))?;
-    let mut input = bytes.as_slice();
+    let mut input = BufReader::new(File::open(
+        storage.join("superblock-000000001/blockstore.db"),
+    )?);
     loop {
         match blockstore::decode(&mut input)? {
             BlockstoreEntry::Reset(reset) => ensure!(reset.slot > 0),

@@ -41,7 +41,6 @@ impl Scenario for AccountReadsDuringResize {
             .create_owned_sized(er.identity(), ACCOUNTS, INITIAL_ACCOUNT_SPACE)
             .await?;
         let addresses: Vec<_> = accounts.into_iter().map(|account| account.address).collect();
-        er.await_clones(&addresses, INITIAL_ACCOUNT_SPACE as usize).await?;
         let sponsor = self.base.funded_payer(crate::PAYER_LAMPORTS).await?;
         self.base.delegate_payer(&sponsor, &self.payer, er.identity()).await?;
 
@@ -52,25 +51,43 @@ impl Scenario for AccountReadsDuringResize {
 
         self.grow_with_reads(&addresses, &mut sizes, "after restart").await?;
 
-        let observed: Vec<u32> = er
-            .accounts(&addresses)
-            .await?
-            .into_iter()
-            .map(|account| account.map_or(0, |a| a.data.len() as u32))
-            .collect();
-        ensure!(observed == sizes);
-
-        Ok(())
+        self.check_sizes(&addresses, &sizes, "after growth").await
     }
 }
 
 impl AccountReadsDuringResize {
+    async fn check_sizes(&self, addresses: &[Pubkey], sizes: &[u32], phase: &str) -> Result<()> {
+        let observed: Vec<_> = self
+            .er
+            .accounts(addresses)
+            .await?
+            .into_iter()
+            .map(|account| account.map_or(0, |account| account.data.len() as u32))
+            .collect();
+        ensure!(
+            observed == sizes,
+            "account sizes {phase}: expected {sizes:?}, got {observed:?}"
+        );
+        Ok(())
+    }
+
     async fn grow_with_reads(
         &self,
         addresses: &[Pubkey],
         sizes: &mut [u32],
         phase: &str,
     ) -> Result<()> {
+        // Fetching an image of the right size can still return a read-only mirror.
+        for address in std::iter::once(self.payer.pubkey()).chain(addresses.iter().copied()) {
+            self.er
+                .await_delegated(
+                    &address,
+                    &format!("resize account {address} is delegated {phase}"),
+                )
+                .await?;
+        }
+        self.check_sizes(addresses, sizes, phase).await?;
+
         let done = Cell::new(false);
         let grow = async {
             let result = self.grow(addresses, sizes, phase).await;
