@@ -1,22 +1,21 @@
 use std::{
     collections::{HashMap, VecDeque},
     marker::PhantomData,
-    ops::ControlFlow::{self, Break, Continue},
+    ops::ControlFlow::{self, Continue},
     rc::Rc,
 };
 
-use anyhow::{ensure, Context, Error};
+use anyhow::{ensure, Context};
 use json::{LazyValue, Value};
 use pubkey::Pubkey;
 use serde::{de::DeserializeOwned, Serialize};
 use signature::Signature;
 use solana_account_decoder_client_types::UiAccount;
-use solana_commitment_config::CommitmentConfig;
 use solana_rpc_client_types::{
-    config::{RpcSignatureSubscribeConfig, RpcTransactionLogsFilter},
-    response::{Response, RpcKeyedAccount, RpcLogsResponse, RpcSignatureResult, SlotInfo},
+    config::RpcTransactionLogsFilter,
+    response::{Response, RpcKeyedAccount, RpcLogsResponse},
 };
-use tokio::{task, time, time::Instant};
+use tokio::{task, time};
 use url::Url;
 
 use super::{
@@ -34,7 +33,7 @@ struct EventBuffer {
 }
 
 impl SubscriptionState for EventBuffer {
-    type Key = (u64, Topic);
+    type Key = u64;
 
     fn on_malformed(&mut self) {
         self.malformed += 1;
@@ -61,7 +60,7 @@ impl EventBuffer {
         self.last_key
     }
 
-    fn observe(&mut self, (key, topic): (u64, Topic), payload: &LazyValue<'_>) -> ControlFlow<()> {
+    fn observe(&mut self, key: u64, payload: &LazyValue<'_>) -> ControlFlow<()> {
         match json::from_str(payload.as_raw_str()) {
             Ok(event) => {
                 if let Some(events) = self.by_key.get_mut(&key) {
@@ -70,12 +69,7 @@ impl EventBuffer {
             }
             Err(_) => self.malformed += 1,
         }
-        // Signature subscriptions are removed by the server after confirmation.
-        if matches!(topic, Topic::Signature) {
-            Break(())
-        } else {
-            Continue(())
-        }
+        Continue(())
     }
 }
 
@@ -151,7 +145,7 @@ impl EventSubscriptions {
 
     async fn subscribe(&self, topic: Topic, params: &impl Serialize) -> Result<u64> {
         let key = self.connection.state_mut().register();
-        self.connection.subscribe(topic, params, (key, topic)).await?;
+        self.connection.subscribe(topic, params, key).await?;
         Ok(key)
     }
 }
@@ -165,13 +159,9 @@ pub struct Subscription<T> {
 
 impl<T: DeserializeOwned> Subscription<T> {
     /// Consume one update from subscriptions on the same connection.
-    pub(crate) async fn next_from(subscriptions: &mut [Self]) -> Result<(usize, T)> {
-        let connection = subscriptions
-            .first()
-            .context("no subscriptions to observe")?
-            .events
-            .connection
-            .clone();
+    pub(crate) async fn next_from(subscriptions: &[Self]) -> Result<(usize, T)> {
+        let first = subscriptions.first().context("no subscriptions to observe")?;
+        let connection = &first.events.connection;
         connection
             .wait("notifications", || {
                 let mut events = connection.state_mut();
@@ -183,11 +173,6 @@ impl<T: DeserializeOwned> Subscription<T> {
                 Ok(None)
             })
             .await
-    }
-
-    pub fn try_next(&mut self) -> Result<Option<T>> {
-        self.events.connection.check_error()?;
-        self.events.connection.state_mut().pop(self.key)
     }
 
     pub async fn next(&mut self) -> Result<T> {
@@ -220,40 +205,6 @@ impl Subscription<Response<RpcLogsResponse>> {
     }
 }
 
-impl Subscription<SlotInfo> {
-    /// Query information absent from notifications after each observed slot.
-    /// Errors fail immediately; `Continue` retries and retains the pending reason.
-    pub async fn query<T>(
-        &mut self,
-        what: &str,
-        observe: impl AsyncFnMut() -> Result<ControlFlow<T, Error>>,
-    ) -> Result<T> {
-        self.query_until(Instant::now() + NETWORK_TIMEOUT, what, observe).await
-    }
-
-    pub(crate) async fn query_until<T>(
-        &mut self,
-        deadline: Instant,
-        what: &str,
-        mut observe: impl AsyncFnMut() -> Result<ControlFlow<T, Error>>,
-    ) -> Result<T> {
-        loop {
-            let observed = time::timeout_at(deadline, observe())
-                .await
-                .map_err(Error::from)
-                .flatten()
-                .with_context(|| what.to_owned())?;
-            let error = match observed {
-                Break(value) => return Ok(value),
-                Continue(error) => error,
-            };
-            time::timeout_at(deadline, self.next())
-                .await
-                .with_context(|| format!("{what}: {error:#}"))??;
-        }
-    }
-}
-
 impl<T> Drop for Subscription<T> {
     fn drop(&mut self) {
         self.events.connection.state_mut().by_key.remove(&self.key);
@@ -261,7 +212,7 @@ impl<T> Drop for Subscription<T> {
         let key = self.key;
         let topic = self.topic;
         task::spawn_local(async move {
-            let _ = connection.unsubscribe((key, topic), topic).await;
+            let _ = connection.unsubscribe(key, topic).await;
         });
     }
 }
@@ -279,7 +230,7 @@ impl EventSubscriptions {
             topic,
             payload: PhantomData,
         };
-        self.connection.subscribe_and_wait(topic, params, (key, topic)).await?;
+        self.connection.subscribe_and_wait(topic, params, key).await?;
         Ok(subscription)
     }
 
@@ -294,25 +245,9 @@ impl EventSubscriptions {
         self.typed(Topic::Program, &subscription::program_params(program)).await
     }
 
-    pub async fn slots(&self) -> Result<Subscription<SlotInfo>> {
-        self.typed(Topic::Slot, &NO_PARAMS).await
-    }
-
     pub async fn logs(&self, account: &Pubkey) -> Result<Subscription<Response<RpcLogsResponse>>> {
         let filter = RpcTransactionLogsFilter::Mentions(vec![account.to_string()]);
         self.typed(Topic::Logs, &subscription::logs_params(filter)).await
-    }
-
-    pub async fn signature(
-        &self,
-        signature: &Signature,
-        commitment: CommitmentConfig,
-    ) -> Result<Subscription<Response<RpcSignatureResult>>> {
-        let config = RpcSignatureSubscribeConfig {
-            commitment: Some(commitment),
-            ..RpcSignatureSubscribeConfig::default()
-        };
-        self.typed(Topic::Signature, &(signature.to_string(), config)).await
     }
 
     pub async fn await_event<T: DeserializeOwned>(

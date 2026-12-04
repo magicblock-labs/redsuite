@@ -1,8 +1,4 @@
-use std::{
-    rc::Rc,
-    slice,
-    time::{Duration, Instant},
-};
+use std::{rc::Rc, slice, time::Duration};
 
 use account::Account;
 use anyhow::{ensure, Context};
@@ -21,15 +17,13 @@ use redsuite_core::{
 };
 use signature::Signature;
 use signer::Signer;
-use tokio::time;
 
 use crate::PAYER_LAMPORTS;
 
 const LABEL_A: &str = "session-isolation-a";
 const INTERCEPT_TIMEOUT: Duration = Duration::from_secs(60);
-const STALE_WINDOW: Duration = Duration::from_secs(5);
-const RECOVERY_WINDOW: Duration = Duration::from_secs(10);
-const POLL: Duration = Duration::from_millis(250);
+const STALE_SLOTS: u64 = 13;
+const RECOVERY_SLOTS: u64 = 25;
 const CANARY_LAMPORTS: u64 = 1_000_000;
 
 fn value(case: u64, step: u64) -> u64 {
@@ -106,13 +100,14 @@ impl SessionB {
     }
 
     /// Observe delayed effects after a delivery barrier, not instead of proving delivery.
-    async fn hold(&self, base: &BaseCtx, er: &ErCtx, window: Duration) -> Result<()> {
-        let started = Instant::now();
-        while started.elapsed() < window {
-            self.check(base, er).await?;
-            time::sleep(POLL).await;
-        }
-        self.check(base, er).await
+    async fn hold(&self, base: &BaseCtx, er: &ErCtx, slots: u64) -> Result<()> {
+        base.api()
+            .check_for_slots(
+                slots,
+                "the new delegation session stays unchanged",
+                async || self.check(base, er).await,
+            )
+            .await
     }
 }
 
@@ -291,12 +286,12 @@ async fn isolate(
     delayed.release();
     faults.reset().await?;
     canary.advance(base, er_a.ctx(), payer).await?;
-    session.hold(base, session_b, STALE_WINDOW).await?;
+    session.hold(base, session_b, STALE_SLOTS).await?;
 
     let restart = er_a.restart(RestartConfig::default()).await?;
     ensure!(restart.exit_code == Some(0));
     let session_b = er_b.unwrap_or_else(|| er_a.ctx());
-    session.hold(base, session_b, RECOVERY_WINDOW).await?;
+    session.hold(base, session_b, RECOVERY_SLOTS).await?;
 
     if er_b.is_some() {
         let stale_write = er_a

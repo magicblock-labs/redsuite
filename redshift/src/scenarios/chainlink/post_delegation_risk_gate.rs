@@ -5,7 +5,6 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::Notify,
     task::{self, JoinHandle},
-    time::timeout,
 };
 
 use anyhow::{ensure, Context};
@@ -33,7 +32,6 @@ const SHUTTLE_ID: u32 = 0;
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 const MERGE_TIMEOUT: Duration = Duration::from_secs(30);
-const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(2);
 
 // The risk server owns the threshold: the validator only ever sees the
 // boolean verdict, so the mock computes isRisky from the seeded score here.
@@ -286,35 +284,14 @@ impl PostDelegationRiskGate {
                 return Ok(());
             }
         } else {
-            if let Err(error) = self
-                .base
+            self.base
                 .api()
                 .await_query("high-risk shuttle undelegates", async || {
-                    let exists = self.base.account(&record).await?.is_some();
-                    Ok(wait::when(!exists, exists))
+                    let owner = self.base.account(&record).await?.map(|account| account.owner);
+                    Ok(wait::when(owner.is_none(), owner))
                 })
                 .await
-            {
-                let (record_owner, rescue) = tokio::join!(
-                    timeout(DIAGNOSTIC_TIMEOUT, async {
-                        self.base
-                            .account(&record)
-                            .await
-                            .map(|account| account.map(|account| account.owner))
-                    }),
-                    timeout(DIAGNOSTIC_TIMEOUT, async {
-                        let metrics = self.private.ctx().scrape_metrics().await?;
-                        Ok::<_, anyhow::Error>(["rescue_scheduled", "rescue_superseded", "rescue_failed"]
-                            .map(|outcome| {
-                                let key = format!("engine_chainsync_activation_failures{{outcome=\"{outcome}\"}}");
-                                (outcome, metrics.get(&key))
-                            }))
-                    }),
-                );
-                return Err(error.context(format!(
-                    "high-risk shuttle {shuttle_ata}: confirmed delegation record {record} owner={record_owner:?}; activation rescue metrics={rescue:?}"
-                )));
-            }
+                .with_context(|| format!("delegation record {record} for shuttle {shuttle_ata}"))?;
             ensure!(self.merge_attempt(&shuttle_ata, &destination_ata).await?.is_none());
         }
         ensure!(self.er_token_amount(&destination_ata).await? == 0);
