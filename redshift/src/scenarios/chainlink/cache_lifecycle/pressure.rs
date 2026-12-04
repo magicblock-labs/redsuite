@@ -1,25 +1,27 @@
 use std::{cell::Cell, rc::Rc, time::Duration};
-use tokio::sync::Notify;
 
 use account::Account;
-use anyhow::ensure;
+use anyhow::{ensure, Context};
 use futures_util::future::{try_join, try_join_all};
 use keypair::Keypair;
 use pubkey::Pubkey;
 use redsuite_core::{
     api::transaction_meta,
-    netfault::{Held, RuleHandle, Selector, Transport, Trap},
-    programs::{CellHeader, CellId, HashState, SettlementMode, REDLINE},
+    netfault::{Held, RuleHandle, Selector, Transport},
+    programs::{CellHeader, CellId, HashState, REDLINE},
     rpc_types::response::TransactionError,
     system, wait, ChainCtx, Result, TxSender,
 };
 use signer::Signer;
-use tokio::time::{self, Instant};
+use tokio::{
+    sync::Notify,
+    time::{self, Instant},
+};
 use tracing::instrument;
 
 use super::{
-    await_local_value, cache_evictions, churn_cache, CacheLifecycle, Mode, BASE_REFRESH,
-    BASE_REWRITE, CACHE_CAPACITY, ER_WRITE, FETCHES,
+    await_local_value, cache_evictions, check_value, churn_cache, CacheLifecycle, Mode,
+    BASE_REFRESH, BASE_REWRITE, CACHE_CAPACITY, ER_WRITE, FETCHES,
 };
 use crate::{
     program::{self, layout, DELEGATION_PROGRAM_ID},
@@ -32,30 +34,60 @@ const FUNDING_BATCH: usize = 16;
 const TIMEOUT: Duration = Duration::from_secs(20);
 const SCENARIO_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// Protected images are ordered with the delegated accounts before the pending ones.
+struct CacheAccounts {
+    funder: Keypair,
+    mirror: Pubkey,
+    keys: Vec<Pubkey>,
+    images: Vec<Option<Account>>,
+    base_delegated: Vec<Option<Account>>,
+    sender: TxSender,
+}
+
+impl CacheAccounts {
+    fn delegated(&self) -> &[Pubkey] {
+        &self.keys[..DELEGATED_COUNT]
+    }
+
+    fn pending(&self) -> &[Pubkey] {
+        &self.keys[DELEGATED_COUNT..]
+    }
+}
+
+#[derive(Default)]
+struct TrafficProgress {
+    sent: Notify,
+    phase: Cell<TrafficPhase>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum TrafficPhase {
+    #[default]
+    Protected,
+    Settling,
+    Done,
+}
+
 impl CacheLifecycle {
-    /// Runs traffic and fault stages together, retaining discovery
-    /// failures until teardown completes.
     pub(super) async fn pressure(&self, mode: Mode, pool: &[Pubkey]) -> Result<()> {
-        let (accounts, stale, settlement) = self.prepare_accounts(mode, pool).await?;
+        let (accounts, stale, settlement) = self.prepare_accounts(mode).await?;
+        let evictions = cache_evictions(&self.er).await?;
         let progress = TrafficProgress::default();
+        // Register before polling traffic so the first send cannot be missed.
+        let warmed = progress.sent.notified();
         let faults = async {
-            progress.await_sent(0).await?;
+            time::timeout(TIMEOUT, warmed).await.context("warmed traffic starts")?;
             for held in stale {
                 held.release();
             }
-            churn_cache(&self.er, accounts.pool, accounts.evictions).await?;
-            match accounts.mode {
+            churn_cache(&self.er, pool, evictions).await?;
+            match mode {
                 Mode::DiscoveryGap => {
-                    self.faults.stall(Selector::default().ws().response().notification());
-                    for key in &accounts.protected_keys {
-                        self.faults
-                            .stall(Selector::methods(&FETCHES).http().response().account(key));
-                    }
-                    self.faults.disconnect(Transport::Ws);
+                    self.blackout_discovery(&accounts.keys);
                 }
                 Mode::StaleFetch => self.stale_fetch(&accounts, &progress).await?,
             }
-            self.complete_settlement(&accounts, &progress, settlement).await
+            self.complete_settlement(&accounts, &progress, settlement, mode).await
         };
         let (_, recovery) = time::timeout(
             SCENARIO_TIMEOUT,
@@ -66,54 +98,6 @@ impl CacheLifecycle {
         ensure!(self.base.accounts(accounts.delegated()).await? == accounts.base_delegated);
         self.faults.reset().await?;
         recovery
-    }
-}
-
-/// Ordered readonly/delegated/pending residents, their protected images, and an eviction pool.
-struct CacheAccounts<'a> {
-    funder: Keypair,
-    mode: Mode,
-    mirror: Pubkey,
-    protected_keys: Vec<Pubkey>,
-    protected: Vec<Option<Account>>,
-    base_delegated: Vec<Option<Account>>,
-    pool: &'a [Pubkey],
-    sender: TxSender,
-    evictions: f64,
-}
-
-impl CacheAccounts<'_> {
-    fn delegated(&self) -> &[Pubkey] {
-        &self.protected_keys[..DELEGATED_COUNT]
-    }
-
-    fn pending(&self) -> &[Pubkey] {
-        &self.protected_keys[DELEGATED_COUNT..]
-    }
-}
-
-/// Coordinates pressure against successful traffic, settlement release, and final drain.
-#[derive(Default)]
-struct TrafficProgress {
-    sent: Cell<u64>,
-    changed: Notify,
-    completed: Cell<bool>,
-    done: Cell<bool>,
-}
-
-impl TrafficProgress {
-    async fn await_sent(&self, start: u64) -> Result<()> {
-        wait::on_change(&self.changed, TIMEOUT, "warmed traffic recovers", || {
-            Ok((self.sent.get() > start).then_some(()))
-        })
-        .await
-    }
-}
-
-impl CacheLifecycle {
-    fn observe(&self, method: &str, key: &Pubkey) -> Trap {
-        self.faults
-            .intercept(Selector::method(method).ws().response().notification().account(key))
     }
 
     pub(super) async fn prepare_pool(&self) -> Result<Vec<Pubkey>> {
@@ -129,13 +113,8 @@ impl CacheLifecycle {
         Ok(pool)
     }
 
-    /// Holds stale reads and undelegation delivery before exposing the residents to pressure.
     #[instrument(skip_all, err)]
-    async fn prepare_accounts<'a>(
-        &self,
-        mode: Mode,
-        pool: &'a [Pubkey],
-    ) -> Result<(CacheAccounts<'a>, Vec<Held>, RuleHandle)> {
+    async fn prepare_accounts(&self, mode: Mode) -> Result<(CacheAccounts, Vec<Held>, RuleHandle)> {
         let er = &self.er;
         let validator = er.identity();
         let funder = self.base.funded_payer(PAYER_LAMPORTS).await?;
@@ -151,16 +130,17 @@ impl CacheLifecycle {
             )
             .await?;
         let mirror = keys.remove(0);
-        let protected_keys = keys.as_slice();
-        let (delegated, pending) = protected_keys.split_at(DELEGATED_COUNT);
-        let er_written_keys = &protected_keys[1..];
-        let stale: Vec<_> = if matches!(mode, Mode::DiscoveryGap) {
-            Vec::new()
-        } else {
-            protected_keys
+        let (delegated, pending) = keys.split_at(DELEGATED_COUNT);
+        let stale: Vec<_> = match mode {
+            Mode::DiscoveryGap => Vec::new(),
+            Mode::StaleFetch => keys
                 .iter()
-                .map(|key| self.observe("programNotification", key))
-                .collect()
+                .map(|key| {
+                    self.faults.intercept(
+                        Selector::method("programNotification").ws().notification().account(key),
+                    )
+                })
+                .collect(),
         };
         let delegates: Vec<_> = (1..=keys.len())
             .map(|index| {
@@ -174,37 +154,21 @@ impl CacheLifecycle {
             .collect();
         self.base.submit_and_confirm(&funder, &delegates).await?;
         let stale = try_join_all(stale.into_iter().map(|trap| trap.wait(TIMEOUT))).await?;
-        er.accounts(protected_keys).await?;
-        er.cells(REDLINE, &payer).write(ER_WRITE, er_written_keys).await?;
-        let settlement = self
-            .faults
-            .stall(Selector::method("sendTransaction").http().request().account(&pending[0]));
-        er.submit_and_confirm(
-            &funder,
-            &[REDLINE
-                .batch()
-                .nonce(1)
-                .settle(owner, pending, SettlementMode::Undelegate)
-                .build()],
-        )
-        .await?;
-        settlement.wait_hit(TIMEOUT).await?;
-        let protected = er.local_accounts(&ACCOUNT_OWNERS, protected_keys).await?;
-        ensure!(protected.iter().all(Option::is_some));
+        er.accounts(&keys).await?;
+        er.cells(REDLINE, &payer).write(ER_WRITE, &keys[1..]).await?;
+        let settlement = self.hold_undelegation(&funder, pending, TIMEOUT).await?;
+        let images = er.local_accounts(&ACCOUNT_OWNERS, &keys).await?;
+        ensure!(images.iter().all(Option::is_some));
         let base_delegated = self.base.accounts(delegated).await?;
-        let before = cache_evictions(&self.er).await?;
         let sender = er.sender(Rc::new(payer));
         Ok((
             CacheAccounts {
                 funder,
-                mode,
                 mirror,
-                protected_keys: keys,
-                protected,
+                keys,
+                images,
                 base_delegated,
-                pool,
                 sender,
-                evictions: before,
             },
             stale,
             settlement,
@@ -213,19 +177,14 @@ impl CacheLifecycle {
 
     /// Checks hash evolution and protected images on each warmed transaction during faults.
     #[instrument(skip_all, err)]
-    async fn traffic(
-        &self,
-        accounts: &CacheAccounts<'_>,
-        progress: &TrafficProgress,
-    ) -> Result<()> {
+    async fn traffic(&self, accounts: &CacheAccounts, progress: &TrafficProgress) -> Result<()> {
         let er = &self.er;
-        let protected_keys = &accounts.protected_keys;
-        let traffic_keys = &protected_keys[..1];
+        let traffic_keys = &accounts.keys[..1];
 
-        let mut expected = accounts.protected.clone();
+        let mut hot = accounts.images[0].clone().context("warmed account missing")?;
         let mut hash = [0; layout::HASH_SIZE];
         let mut id = 0;
-        while !progress.done.get() {
+        while !matches!(progress.phase.get(), TrafficPhase::Done) {
             id += 1;
             let ixs = [REDLINE.fold_hashes(id, 0, traffic_keys)];
             let signature = wait::retry("warmed submission recovers", TIMEOUT, async || {
@@ -241,7 +200,7 @@ impl CacheLifecycle {
                 );
             } else {
                 hash = HashState::fold(id, &[hash], 0);
-                let data = &mut expected[0].as_mut().unwrap().data;
+                let data = &mut hot.data;
                 let mut header = CellHeader::try_decode(data)?;
                 header.value = id;
                 header.revision += 2;
@@ -249,13 +208,23 @@ impl CacheLifecycle {
                 data[layout::HASH_OFFSET..layout::HASH_OFFSET + layout::HASH_SIZE]
                     .copy_from_slice(&hash);
             }
-            let count =
-                if progress.completed.get() { DELEGATED_COUNT } else { protected_keys.len() };
-            let actual = er.local_accounts(&ACCOUNT_OWNERS, &protected_keys[..count]).await?;
-            ensure!(actual == expected[..count]);
+            let images = er.local_accounts(&ACCOUNT_OWNERS, &accounts.keys).await?;
+            // Settlement can release pending accounts while the scan is in flight.
+            let checked = if matches!(progress.phase.get(), TrafficPhase::Protected) {
+                accounts.keys.len()
+            } else {
+                DELEGATED_COUNT
+            };
+            ensure!(
+                images[0].as_ref() == Some(&hot),
+                "warmed account image differs"
+            );
+            ensure!(
+                images[1..checked] == accounts.images[1..checked],
+                "protected account images differ"
+            );
             if meta.err.is_none() {
-                progress.sent.set(progress.sent.get() + 1);
-                progress.changed.notify_waiters();
+                progress.sent.notify_waiters();
             }
         }
         Ok(())
@@ -265,37 +234,47 @@ impl CacheLifecycle {
     #[instrument(skip_all, err)]
     async fn stale_fetch(
         &self,
-        accounts: &CacheAccounts<'_>,
+        accounts: &CacheAccounts,
         progress: &TrafficProgress,
     ) -> Result<()> {
         let er = &self.er;
         let target = accounts.mirror;
+        let mirror = &[target];
         let pending = accounts.pending();
-        let cold = er.local_accounts(&ACCOUNT_OWNERS, &[target]).await?;
-        ensure!(cold[0].is_none());
-        let reconnect = self.observe("accountSubscribe", &pending[0]);
+        ensure!(er.local_accounts(&ACCOUNT_OWNERS, mirror).await?[0].is_none());
+        // Holding a subscribe reply can turn normal replay into a setup timeout.
+        let subscribe = Selector::method("accountSubscribe").ws().response();
+        let reconnect = self.faults.observe(subscribe.clone().account(&pending[0]));
         self.faults.disconnect(Transport::Ws);
-        let reconnect = reconnect.wait(TIMEOUT).await?;
-        let registered = self.observe("accountSubscribe", &target);
-        let old = self
-            .faults
-            .intercept(Selector::methods(&FETCHES).http().response().account(&target));
+        reconnect.wait_hit(TIMEOUT).await.context("pending account resubscribe reply")?;
+        reconnect.remove();
+
+        let registered = self.faults.observe(subscribe.account(&target));
+        let fetch = Selector::methods(&FETCHES).http().response().account(&target);
+        let old = self.faults.intercept(fetch.clone());
         let latest = BASE_REFRESH + 1;
-        let (read, ()) = try_join(er.account(&target), async {
-            registered.wait(TIMEOUT).await?.release();
+        let (read, retries) = try_join(er.account(&target), async {
             let old = old.wait(TIMEOUT).await?;
-            let notification = self.observe("accountNotification", &target);
-            self.base.cells(REDLINE, &accounts.funder).write(latest, &[target]).await?;
-            notification.wait(TIMEOUT).await?.release();
-            await_local_value(er, "latest base value observed locally", &[target], latest).await?;
+            // A later HTTP retry must not supply the value we expect from the subscription.
+            let retries = self.faults.stall(fetch);
+            registered.wait_hit(TIMEOUT).await.context("cold mirror subscribe reply")?;
+            registered.remove();
+            let notification = self.faults.observe(
+                Selector::method("accountNotification").ws().notification().account(&target),
+            );
+            self.base.cells(REDLINE, &accounts.funder).write(latest, mirror).await?;
+            notification.wait_hit(TIMEOUT).await.context("cold mirror receives an update")?;
+            notification.remove();
+            await_local_value(er, "newer value arrives before stale fetch", mirror, latest).await?;
+            let resumed = progress.sent.notified();
             old.release();
-            progress.await_sent(progress.sent.get()).await?;
-            reconnect.release();
-            Ok(())
+            time::timeout(TIMEOUT, resumed).await.context("warmed traffic recovers")?;
+            Ok(retries)
         })
         .await?;
         ensure!(crate::account_id(read) == Some(latest));
-        await_local_value(er, "latest base value observed locally", &[target], latest).await?;
+        await_local_value(er, "stale fetch leaves mirror unchanged", mirror, latest).await?;
+        retries.remove();
         ensure!(self
             .base
             .accounts(pending)
@@ -305,25 +284,24 @@ impl CacheLifecycle {
         Ok(())
     }
 
-    /// Releases settlement, rewrites base state, and distinguishes passive discovery from refetch.
-    /// The inner result defers reconnect-gap failures until traffic and teardown finish.
+    /// Defers a passive discovery failure until after traffic drains and faults are cleared.
     #[instrument(skip_all, err)]
     async fn complete_settlement(
         &self,
-        accounts: &CacheAccounts<'_>,
+        accounts: &CacheAccounts,
         progress: &TrafficProgress,
         settlement: RuleHandle,
+        mode: Mode,
     ) -> Result<Result<()>> {
         let er = &self.er;
         let readonly = &[accounts.mirror];
         let pending = accounts.pending();
-        progress.completed.set(true);
+        progress.phase.set(TrafficPhase::Settling);
         settlement.remove();
         self.base
             .api()
             .await_accounts(pending, "base undelegation", |actual| {
-                for (actual, expected) in actual.iter().zip(&accounts.protected[DELEGATED_COUNT..])
-                {
+                for (actual, expected) in actual.iter().zip(&accounts.images[DELEGATED_COUNT..]) {
                     let actual = actual.as_ref().map(|a| (a.owner, &a.data));
                     let expected = expected.as_ref().map(|a| (program::id(), &a.data));
                     ensure!(actual == expected);
@@ -333,8 +311,7 @@ impl CacheLifecycle {
             .await?;
         let released_at = Instant::now();
         self.base.cells(REDLINE, &accounts.funder).write(BASE_REWRITE, pending).await?;
-        let recovery = if matches!(accounts.mode, Mode::DiscoveryGap) {
-            // Defer recovery failures until warmed traffic and teardown finish.
+        let recovery = if matches!(mode, Mode::DiscoveryGap) {
             await_local_value(
                 er,
                 "ER discovers the completed undelegation",
@@ -354,15 +331,7 @@ impl CacheLifecycle {
                 .await_accounts(
                     pending,
                     "completed accounts refetch current base state",
-                    |observed| {
-                        ensure!(observed.len() == pending.len());
-                        for account in observed {
-                            let actual =
-                                account.as_ref().and_then(|a| CellHeader::written_id(&a.data));
-                            ensure!(actual == Some(BASE_REWRITE));
-                        }
-                        Result::Ok(())
-                    },
+                    |observed| check_value(observed, BASE_REWRITE),
                 )
                 .await?;
             Ok(())
@@ -370,24 +339,16 @@ impl CacheLifecycle {
         self.base.cells(REDLINE, &accounts.funder).write(BASE_REFRESH, readonly).await?;
         // Base confirmation does not wait for ER subscription delivery.
         er.api()
-            .await_accounts(
-                readonly,
-                "final readonly mirrors synchronized",
-                |observed| {
-                    for account in observed {
-                        let actual = account.as_ref().and_then(|a| CellHeader::written_id(&a.data));
-                        ensure!(actual == Some(BASE_REFRESH));
-                    }
-                    Result::Ok(())
-                },
-            )
+            .await_accounts(readonly, "final readonly mirror synchronized", |observed| {
+                check_value(observed, BASE_REFRESH)
+            })
             .await?;
         let local = er.local_accounts(&ACCOUNT_OWNERS, readonly).await?;
         // Readonly entries may be evicted after the fetch.
         for local in local.into_iter().flatten() {
             ensure!(CellHeader::written_id(&local.data) == Some(BASE_REFRESH));
         }
-        progress.done.set(true);
-        Result::Ok(recovery)
+        progress.phase.set(TrafficPhase::Done);
+        Ok(recovery)
     }
 }

@@ -2,11 +2,16 @@ mod pressure;
 mod transport;
 
 use crate::ACCOUNT_OWNERS;
+use account::Account;
 use anyhow::{ensure, Context};
+use keypair::Keypair;
 use pubkey::Pubkey;
 use redsuite_core::{
-    netfault::Faults, programs::CellHeader, wait, BaseCtx, ChainCtx, ErCtx, Result, Scenario,
+    netfault::{Faults, RuleHandle, Selector, Transport},
+    programs::{CellHeader, SettlementMode, REDLINE},
+    wait, BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
+use signer::Signer;
 use std::{rc::Rc, time::Duration};
 
 pub const CACHE_CAPACITY: usize = 256;
@@ -87,6 +92,37 @@ pub struct CacheLifecycle {
     er: ErCtx,
 }
 
+impl CacheLifecycle {
+    async fn hold_undelegation(
+        &self,
+        funder: &Keypair,
+        pending: &[Pubkey],
+        timeout: Duration,
+    ) -> Result<RuleHandle> {
+        let settlement = self
+            .faults
+            .stall(Selector::method("sendTransaction").http().request().account(&pending[0]));
+        let instruction = REDLINE
+            .batch()
+            .nonce(1)
+            .settle(funder.pubkey(), pending, SettlementMode::Undelegate)
+            .build();
+        self.er.submit_and_confirm(funder, &[instruction]).await?;
+        settlement.wait_hit(timeout).await?;
+        Ok(settlement)
+    }
+
+    /// Leaves gRPC as the only discovery source for these accounts.
+    fn blackout_discovery(&self, keys: &[Pubkey]) -> RuleHandle {
+        let ws = self.faults.stall(Selector::default().ws().response().notification());
+        for key in keys {
+            self.faults.stall(Selector::methods(&FETCHES).http().response().account(key));
+        }
+        self.faults.disconnect(Transport::Ws);
+        ws
+    }
+}
+
 impl Scenario for CacheLifecycle {
     async fn setup(base: Rc<BaseCtx>, er: ErCtx, _: ()) -> Result<Self> {
         let faults = er.faults()?;
@@ -110,13 +146,13 @@ const FETCHES: [&str; 2] = ["getAccountInfo", "getMultipleAccounts"];
 async fn await_local_value(er: &ErCtx, what: &str, keys: &[Pubkey], expected: u64) -> Result<()> {
     let mut watch = er.api().watch_accounts(keys).await?;
     watch.seed(er.local_accounts(&ACCOUNT_OWNERS, keys).await?)?;
-    watch
-        .until(what, |accounts| {
-            for account in accounts {
-                let actual = account.as_ref().and_then(|a| CellHeader::written_id(&a.data));
-                ensure!(actual == Some(expected));
-            }
-            Result::Ok(())
-        })
-        .await
+    watch.until(what, |accounts| check_value(accounts, expected)).await
+}
+
+fn check_value(accounts: &[Option<Account>], expected: u64) -> Result<()> {
+    for account in accounts {
+        let actual = account.as_ref().and_then(|a| CellHeader::written_id(&a.data));
+        ensure!(actual == Some(expected));
+    }
+    Ok(())
 }

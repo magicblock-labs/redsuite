@@ -1,15 +1,17 @@
 use std::time::Duration;
 
-use anyhow::{bail, ensure, Context};
+use anyhow::{bail, ensure};
 use redsuite_core::{
-    netfault::{Selector, Transport},
-    programs::{CellId, SettlementMode, REDLINE},
+    programs::{CellId, REDLINE},
     ChainCtx, Result,
 };
 use signer::Signer;
 use tokio::time::Instant;
 
-use super::{await_local_value, CacheLifecycle, BASE_REFRESH, BASE_REWRITE, ER_WRITE, FETCHES};
+use super::{
+    await_local_value, cache_evictions, check_value, CacheLifecycle, BASE_REFRESH, BASE_REWRITE,
+    ER_WRITE,
+};
 use crate::{program, ACCOUNT_OWNERS, ACCOUNT_SPACE, PAYER_LAMPORTS};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -21,11 +23,7 @@ impl CacheLifecycle {
     /// HTTP fetch responses and WebSocket notifications are withheld to expose that path alone.
     pub(super) async fn transport_baseline(&self) -> Result<()> {
         let er = &self.er;
-        let evictions_before = er
-            .scrape_metrics()
-            .await?
-            .get("engine_keeper_account_cache_evictions")
-            .context("missing cache eviction counter")?;
+        let evictions_before = cache_evictions(er).await?;
         let validator = er.identity();
         let funder = self.base.funded_payer(PAYER_LAMPORTS).await?;
         let owner = funder.pubkey();
@@ -50,31 +48,13 @@ impl CacheLifecycle {
         self.base.submit_and_confirm(&funder, &delegates).await?;
         er.accounts(&keys).await?;
         er.cells(REDLINE, &payer).write(ER_WRITE, pending).await?;
-        ensure!(er
-            .local_accounts(&ACCOUNT_OWNERS, pending)
-            .await?
-            .into_iter()
-            .all(|account| crate::account_id(account) == Some(ER_WRITE)));
+        check_value(
+            &er.local_accounts(&ACCOUNT_OWNERS, pending).await?,
+            ER_WRITE,
+        )?;
 
-        let settlement = self
-            .faults
-            .stall(Selector::method("sendTransaction").http().request().account(&pending[0]));
-        er.submit_and_confirm(
-            &funder,
-            &[REDLINE
-                .batch()
-                .nonce(1)
-                .settle(owner, pending, SettlementMode::Undelegate)
-                .build()],
-        )
-        .await?;
-        settlement.wait_hit(TIMEOUT).await?;
-
-        let ws_blackout = self.faults.stall(Selector::default().ws().response().notification());
-        for key in &keys {
-            self.faults.stall(Selector::methods(&FETCHES).http().response().account(key));
-        }
-        self.faults.disconnect(Transport::Ws);
+        let settlement = self.hold_undelegation(&funder, pending, TIMEOUT).await?;
+        let ws_blackout = self.blackout_discovery(&keys);
         settlement.remove();
 
         self.base
@@ -120,8 +100,7 @@ impl CacheLifecycle {
         self.faults.restore();
 
         ensure!(
-            er.scrape_metrics().await?.get("engine_keeper_account_cache_evictions")
-                == Some(evictions_before),
+            cache_evictions(er).await? == evictions_before,
             "transport baseline evicted accounts"
         );
         self.faults.reset().await?;
