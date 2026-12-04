@@ -1,7 +1,4 @@
-use std::{
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::rc::Rc;
 
 use anyhow::{anyhow, ensure, Context};
 use instruction::Instruction;
@@ -17,19 +14,16 @@ use redsuite_core::{
 use signature::Signature;
 use signer::Signer;
 use solana_address_lookup_table_interface::instruction::create_lookup_table;
-use tokio::time;
 
 use crate::{ACCOUNT_SPACE, PAYER_LAMPORTS};
 
 const LABEL: &str = "clone-without-alt-writes";
-const ALT_SETTLE: Duration = Duration::from_secs(1);
 const SIGNATURE_WINDOW: usize = 50;
 
 const MEMO_V1_ID: Pubkey = Pubkey::from_str_const("Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo");
 const MEMO_V2_ID: Pubkey = Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 
 const PAYER_DELEGATION: u64 = 1_000_000_000;
-const INVOKE_TIMEOUT: Duration = Duration::from_secs(30);
 const LOADER_V3_PROGRAMDATA_METADATA: usize = 45;
 
 const WRITES: [u64; 2] = [61, 62];
@@ -81,9 +75,7 @@ impl PrivateErScenario for ProgramMaterialization {
                 if self.baseline.contains(&signature) {
                     continue;
                 }
-                let Some(tx) = self.base.api().get_transaction(&signature).await? else {
-                    continue;
-                };
+                let tx = self.base.api().await_transaction(&signature).await?;
                 if transaction_logs(transaction_meta(&tx)?)
                     .iter()
                     .any(|line| line.contains(&alt_program))
@@ -102,10 +94,9 @@ impl PrivateErScenario for ProgramMaterialization {
         verify_loaders(&self.base, er).await?;
         verify_multi_program(&self.base, er).await?;
 
-        time::sleep(ALT_SETTLE).await;
-        ensure!(alt_transactions().await? == 0);
-        // Keep the detector's positive control out of the ER observation window.
+        // Drain the ER before the final negative check and keep the positive control outside it.
         self.private.finish().await?;
+        ensure!(alt_transactions().await? == 0);
 
         let recent_slot = self.base.api().get_slot().await?;
         let (create, _) =
@@ -124,34 +115,25 @@ async fn verify_loaders(base: &BaseCtx, er: &ErCtx) -> Result<()> {
     let memo_v2 = MEMO_V2_ID;
 
     let base_memo_v1 = base.account(&memo_v1).await?.context("memo v1 is not on the base chain")?;
-    invoke_until(
-        er,
-        &payer,
-        |attempt| memo_instruction(memo_v1, attempt),
-        |logs| program_succeeded(logs, &memo_v1),
-    )
+    invoke(er, &payer, memo_instruction(memo_v1), |logs| {
+        program_succeeded(logs, &memo_v1)
+    })
     .await?;
     let (v1_owner, v1_data) = cloned_program(er, &memo_v1).await?;
     ensure!(v1_owner == sdk_ids::bpf_loader_deprecated::ID);
     ensure!(v1_data == base_memo_v1.data);
 
     let base_memo_v2 = base.account(&memo_v2).await?.context("memo v2 is not on the base chain")?;
-    invoke_until(
-        er,
-        &payer,
-        |attempt| memo_instruction(memo_v2, attempt),
-        has_memo,
-    )
-    .await?;
+    invoke(er, &payer, memo_instruction(memo_v2), has_memo).await?;
     let (v2_owner, v2_data) = cloned_program(er, &memo_v2).await?;
     ensure!(v2_owner == sdk_ids::loader_v4::ID);
     ensure!(v2_data == base_memo_v2.data);
 
     let (v3_id, _) = topology::redshift_loader_v3_target();
-    invoke_until(
+    invoke(
         er,
         &payer,
-        |attempt| Redshift::at(v3_id).log(&format!("probe {attempt}")),
+        Redshift::at(v3_id).log("probe loader v3"),
         has_probe,
     )
     .await?;
@@ -208,12 +190,8 @@ async fn verify_multi_program(base: &BaseCtx, er: &ErCtx) -> Result<()> {
     Ok(())
 }
 
-fn memo_instruction(program_id: Pubkey, attempt: u64) -> Instruction {
-    Instruction::new_with_bytes(
-        program_id,
-        format!("redsuite memo {attempt}").as_bytes(),
-        vec![],
-    )
+fn memo_instruction(program_id: Pubkey) -> Instruction {
+    Instruction::new_with_bytes(program_id, b"redsuite memo", vec![])
 }
 
 fn has_probe(logs: &[String]) -> bool {
@@ -234,41 +212,27 @@ async fn cloned_program(er: &ErCtx, program: &Pubkey) -> Result<(Pubkey, Vec<u8>
     Ok((cloned.owner, cloned.data))
 }
 
-/// Retries through asynchronous materialization, requiring matching execution logs on success.
-async fn invoke_until(
+/// Waits for the executable image before sending, then requires its actual execution logs.
+async fn invoke(
     er: &ErCtx,
     payer: &Keypair,
-    build: impl Fn(u64) -> Instruction,
+    instruction: Instruction,
     accept: impl Fn(&[String]) -> bool,
 ) -> Result<()> {
-    let deadline = Instant::now() + INVOKE_TIMEOUT;
+    er.await_program_clone(&instruction.program_id).await?;
     let events = er.api().events().await?;
     let mut notifications = events.logs(&payer.pubkey()).await?;
-    let mut attempt = 0u64;
-    loop {
-        attempt += 1;
-        match er.submit_and_confirm(payer, &[build(attempt)]).await {
-            Ok(signature) => {
-                let update =
-                    time::timeout_at(deadline.into(), notifications.for_signature(&signature))
-                        .await
-                        .context("program logs not delivered")??;
-                ensure!(
-                    update.err.is_none(),
-                    "program invocation failed: {:?}",
-                    update.err
-                );
-                if accept(&update.logs) {
-                    return Ok(());
-                }
-            }
-            Err(err) => {
-                if Instant::now() >= deadline {
-                    return Err(err.context("program invocation never succeeded"));
-                }
-            }
-        }
-        ensure!(Instant::now() < deadline);
-        time::sleep(Duration::from_millis(500)).await;
-    }
+    let signature = er.submit_and_confirm(payer, &[instruction]).await?;
+    let update = notifications.for_signature(&signature).await?;
+    ensure!(
+        update.err.is_none(),
+        "program invocation failed: {:?}",
+        update.err
+    );
+    ensure!(
+        accept(&update.logs),
+        "unexpected program logs: {:?}",
+        update.logs
+    );
+    Ok(())
 }

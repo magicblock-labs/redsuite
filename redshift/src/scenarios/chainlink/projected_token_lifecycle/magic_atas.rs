@@ -1,4 +1,4 @@
-use std::{slice, time::Duration};
+use std::slice;
 
 use account::Account;
 use anyhow::{ensure, Context};
@@ -6,7 +6,6 @@ use pubkey::Pubkey;
 use redsuite_core::{dlp, system, wait, ChainCtx, Result};
 use sdk::spl::{builders::WithdrawThroughDelegatedShuttleWithMergeBuilder, find_rent_pda};
 use signer::Signer;
-use tokio::time;
 use tracing::instrument;
 
 use super::{amount, check_readonly, spl, ProjectedTokenLifecycle, Wallet, SUPPLY};
@@ -17,7 +16,7 @@ const ALLOWANCE: u64 = 25;
 const RETURNED: u64 = 10;
 const DELEGATE: Pubkey = Pubkey::new_from_array([1; 32]);
 const OTHER_DELEGATE: Pubkey = Pubkey::new_from_array([2; 32]);
-const SETTLE: Duration = Duration::from_secs(2);
+const OVERLAY_STABILITY_SLOTS: u64 = 5;
 
 /// Distinct ways a temporary token overlay can drain, close, be replaced, or
 /// settle through a shuttle.
@@ -253,15 +252,25 @@ impl MagicAtas<'_> {
         }
         self.supply += DEPOSIT;
         let Some((balance, approval)) = case.merged() else {
-            time::sleep(SETTLE).await;
-            ensure!(er.account(&destination.ata).await? == overlay);
+            tokens
+                .base
+                .api()
+                .check_for_slots(
+                    OVERLAY_STABILITY_SLOTS,
+                    "incompatible backing leaves the overlay intact",
+                    async || {
+                        ensure!(er.account(&destination.ata).await? == overlay);
+                        Ok(())
+                    },
+                )
+                .await?;
             self.source_balance -= RECEIVE;
             self.extra_claims += RECEIVE + DEPOSIT;
             return Ok(());
         };
         let base_ata = tokens.base.account(&destination.ata).await?.context("base ATA missing")?;
         er.api()
-            .await_accounts(
+            .await_account_updates(
                 &[destination.ata],
                 "delegation takes over the Magic ATA without closing it",
                 |accounts| {
@@ -280,8 +289,18 @@ impl MagicAtas<'_> {
             let signature = tokens.commit(1, slice::from_ref(destination)).await?;
             tokens.settled(&signature, &[destination.eata], false).await?;
             ensure!(amount(tokens.base.as_ref(), &destination.eata).await? == balance);
-            time::sleep(SETTLE).await;
-            ensure!(amount(er, &destination.ata).await? == balance);
+            tokens
+                .base
+                .api()
+                .check_for_slots(
+                    OVERLAY_STABILITY_SLOTS,
+                    "a commit retains the projected balance",
+                    async || {
+                        ensure!(amount(er, &destination.ata).await? == balance);
+                        Ok(())
+                    },
+                )
+                .await?;
         }
         self.source_balance += DEPOSIT;
         self.drain(destination, balance).await
@@ -304,7 +323,7 @@ impl MagicAtas<'_> {
         drop(account);
         drop(events);
         er.api()
-            .await_accounts(
+            .await_account_updates(
                 &[destination.ata],
                 "close restores the base ATA",
                 |accounts| {

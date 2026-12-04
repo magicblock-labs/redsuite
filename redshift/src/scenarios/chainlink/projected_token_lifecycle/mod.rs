@@ -560,7 +560,7 @@ impl ProjectedTokenLifecycle {
         let atas = self.wallets.each_ref().map(|wallet| wallet.ata);
         self.er
             .api()
-            .await_accounts(&atas, "projected balances converge", |accounts| {
+            .await_account_updates(&atas, "projected balances converge", |accounts| {
                 for (account, expected) in accounts.iter().zip(expected) {
                     let actual = spl::account_balance(account.as_ref().context("ATA missing")?)
                         .context("token balance missing")?;

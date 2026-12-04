@@ -1,4 +1,7 @@
-use std::{collections::HashSet, mem, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    ops::ControlFlow::{Break, Continue},
+};
 
 use anyhow::{anyhow, ensure, Context};
 use pubkey::Pubkey;
@@ -7,7 +10,7 @@ use solana_rpc_client_types::response::{Response, RpcLogsResponse};
 use solana_transaction_status_client_types::{
     EncodedConfirmedTransactionWithStatusMeta, UiTransactionStatusMeta,
 };
-use tokio::time::{self, MissedTickBehavior};
+use tokio::time;
 use tracing::debug;
 
 use crate::{
@@ -32,8 +35,6 @@ const SCHEDULE_MARKER: &str = "Scheduled intent id: ";
 const OUTBOX_MARKER: &str = "Outbox for scheduled intent: ";
 
 const RECEIPT_HISTORY_LIMIT: usize = 64;
-
-const RECEIPT_HISTORY_REFRESH: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
 pub struct CommitReceipt {
@@ -289,27 +290,25 @@ pub fn parse_receipt(signature: Signature, receipt_tx: &UiTransactionStatusMeta)
 
 // Address history also contains acceptance, progress, and failed transactions.
 // Only a successful outbox-program transaction with receipt logs is a completion.
-fn parse_outbox_completion(
+fn outbox_completion(
     signature: Signature,
     transaction: &EncodedConfirmedTransactionWithStatusMeta,
-) -> Result<Option<CommitReceipt>> {
-    let Some(meta) = transaction.transaction.meta.as_ref() else {
-        return Ok(None);
-    };
-    if meta.err.is_some() {
-        return Ok(None);
+    intent_id: u64,
+    min_slot: u64,
+) -> Option<CommitReceipt> {
+    let meta = transaction.transaction.meta.as_ref()?;
+    if transaction.slot < min_slot || meta.err.is_some() {
+        return None;
     }
-    let Some(decoded) = transaction.transaction.transaction.decode() else {
-        return Ok(None);
-    };
+    let decoded = transaction.transaction.transaction.decode()?;
     let keys = decoded.message.static_account_keys();
     if !decoded.message.instructions().iter().any(|instruction| {
         keys.get(instruction.program_id_index as usize) == Some(&topology::OUTBOX_INTENT_ID)
     }) {
-        return Ok(None);
+        return None;
     }
     let receipt = parse_receipt(signature, meta);
-    Ok(receipt.commit_id.map(|_| receipt))
+    (receipt.commit_id == Some(intent_id)).then_some(receipt)
 }
 
 fn parse_logs(
@@ -398,16 +397,11 @@ pub async fn receipt_for_target_if_present(
             .transpose(),
         ReceiptTarget::Outbox { address, intent_id, min_slot } => {
             for signature in er.get_signatures_for_address(&address, RECEIPT_HISTORY_LIMIT).await? {
-                if let Some(tx) = er.get_transaction(&signature).await? {
-                    if tx.slot < min_slot {
-                        continue;
-                    }
-                    let Some(receipt) = parse_outbox_completion(signature, &tx)? else {
-                        continue;
-                    };
-                    if receipt.commit_id == Some(intent_id) {
-                        return Ok(Some(receipt));
-                    }
+                let Some(tx) = er.get_transaction(&signature).await? else {
+                    continue;
+                };
+                if let Some(receipt) = outbox_completion(signature, &tx, intent_id, min_slot) {
+                    return Ok(Some(receipt));
                 }
             }
             Ok(None)
@@ -416,7 +410,7 @@ pub async fn receipt_for_target_if_present(
 }
 
 /// Confirms no completion for `target` paid by `payer` is visible in outbox history.
-/// Listed signatures with unreadable transaction bodies are retried a bounded number of times.
+/// A listed but not yet readable body leaves the result unknown.
 pub async fn ensure_receipt_absent(er: &Api, target: ReceiptTarget, payer: &Pubkey) -> Result<()> {
     let ReceiptTarget::Outbox { address, intent_id, min_slot } = target else {
         ensure!(
@@ -426,42 +420,30 @@ pub async fn ensure_receipt_absent(er: &Api, target: ReceiptTarget, payer: &Pubk
         return Ok(());
     };
 
-    const ATTEMPTS: usize = 5;
-    const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
-
-    for attempt in 0..ATTEMPTS {
+    er.await_query("prove absence in confirmed outbox history", async || {
         let signatures = er.get_signatures_for_address(&address, RECEIPT_HISTORY_LIMIT).await?;
-        let mut unreadable_body = false;
+        let mut unreadable = None;
 
         for signature in signatures {
-            match er.get_transaction(&signature).await? {
-                Some(transaction) => {
-                    if transaction.slot < min_slot {
-                        continue;
-                    }
-                    let Some(receipt) = parse_outbox_completion(signature, &transaction)? else {
-                        continue;
-                    };
-                    ensure!(
-                        receipt.commit_id != Some(intent_id) || receipt.payer != Some(*payer),
-                        "completion for intent {intent_id} is visible"
-                    );
-                }
-                None => unreadable_body = true,
-            }
+            let Some(tx) = er.get_transaction(&signature).await? else {
+                unreadable = Some(signature);
+                continue;
+            };
+            let completion = outbox_completion(signature, &tx, intent_id, min_slot);
+            ensure!(
+                completion.is_none_or(|receipt| receipt.payer != Some(*payer)),
+                "completion for intent {intent_id} is visible"
+            );
         }
 
-        if !unreadable_body {
-            return Ok(());
-        }
-        if attempt + 1 < ATTEMPTS {
-            time::sleep(RETRY_INTERVAL).await;
-        }
-    }
-
-    anyhow::bail!(
-        "outbox history lists a signature whose transaction body is unreadable; receipt absence is unresolved"
-    )
+        Ok(match unreadable {
+            Some(signature) => Continue(anyhow!(
+                "outbox history lists {signature} without a readable body"
+            )),
+            None => Break(()),
+        })
+    })
+    .await
 }
 
 pub async fn scheduled_intent_id(er: &Api, commit_signature: &Signature) -> Result<u64> {
@@ -476,61 +458,39 @@ pub async fn fetch_commit_receipt_by_intent(
     intent_id: u64,
     min_slot: u64,
 ) -> Result<CommitReceipt> {
-    let mut last_fetch_error = None;
-    let result = time::timeout(NETWORK_TIMEOUT, async {
-        let events = er.events().await?;
-        let mut logs = events.logs(validator).await?;
-        let mut slots = events.slots().await?;
-        let mut history = time::interval(RECEIPT_HISTORY_REFRESH);
-        history.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut seen = HashSet::new();
-        let mut pending = Vec::new();
-        loop {
-            for signature in mem::take(&mut pending) {
-                match er.get_transaction(&signature).await {
-                    Ok(Some(transaction)) => {
-                        if transaction.slot < min_slot {
-                            continue;
-                        }
-                        let Some(receipt) = parse_outbox_completion(signature, &transaction)?
-                        else {
-                            continue;
-                        };
-                        if receipt.commit_id == Some(intent_id) {
-                            return Ok(receipt);
-                        }
-                    }
-                    Ok(None) => pending.push(signature),
-                    Err(error) => {
-                        last_fetch_error = Some(error);
-                        pending.push(signature);
-                    }
-                }
+    let mut seen = HashSet::new();
+    let mut pending = VecDeque::new();
+    let what =
+        format!("publish receipt for intent {intent_id} at {validator} from slot {min_slot}");
+    er.await_query(&what, async || {
+        let mut read_error = None;
+        match er.get_signatures_for_address(validator, RECEIPT_HISTORY_LIMIT).await {
+            Ok(signatures) => {
+                pending.extend(signatures.into_iter().filter(|signature| seen.insert(*signature)))
             }
-            tokio::select! {
-                update = logs.next() => {
-                    let signature = update?.value.signature.parse()?;
-                    if seen.insert(signature) { pending.push(signature); }
-                }
-                update = slots.next() => { update?; }
-                _ = history.tick() => {
-                    match er.get_signatures_for_address(validator, RECEIPT_HISTORY_LIMIT).await {
-                        Ok(signatures) => pending
-                            .extend(signatures.into_iter().filter(|signature| seen.insert(*signature))),
-                        Err(error) => last_fetch_error = Some(error),
+            Err(error) => read_error = Some(error),
+        }
+        // The address index can be visible before a transaction body is readable.
+        for _ in 0..pending.len() {
+            let Some(signature) = pending.pop_front() else { break };
+            match er.get_transaction(&signature).await {
+                Ok(Some(tx)) => {
+                    if let Some(receipt) = outbox_completion(signature, &tx, intent_id, min_slot) {
+                        return Ok(Break(receipt));
                     }
+                }
+                Ok(None) => pending.push_back(signature),
+                Err(error) => {
+                    read_error = Some(error);
+                    pending.push_back(signature);
                 }
             }
         }
+        Ok(Continue(read_error.unwrap_or_else(|| {
+            anyhow!("no matching completion in confirmed outbox history")
+        })))
     })
-    .await;
-    match result {
-        Ok(result) => result,
-        Err(timeout_error) => Err(last_fetch_error.unwrap_or_else(|| timeout_error.into()))
-            .with_context(|| {
-                format!("commit receipt for intent {intent_id} at {validator} after slot {min_slot} not published")
-            }),
-    }
+    .await
 }
 
 #[cfg(test)]

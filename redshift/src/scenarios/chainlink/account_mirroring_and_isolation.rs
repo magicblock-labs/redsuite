@@ -1,4 +1,4 @@
-use std::{rc::Rc, time::Duration};
+use std::{rc::Rc, slice};
 
 use account::Account;
 use anyhow::{ensure, Context};
@@ -6,7 +6,6 @@ use keypair::Keypair;
 use pubkey::Pubkey;
 use redsuite_core::{system, BaseCtx, ChainCtx, ErCtx, Result, Scenario};
 use signer::Signer;
-use tokio::time;
 use tracing::instrument;
 
 use crate::{ACCOUNT_SPACE, PAYER_LAMPORTS};
@@ -15,7 +14,7 @@ const PRE_CLONE_WRITE: u64 = 11;
 const POST_CLONE_WRITE: u64 = 12;
 const UNDELEGATED_WRITE: u64 = 13;
 
-const FREEZE_SETTLE: Duration = Duration::from_millis(800);
+const ISOLATION_SLOTS: u64 = 2;
 const FIRST_AIRDROP: u64 = 2_000_000_000;
 const SECOND_AIRDROP: u64 = 1_000_000_000;
 const CHAIN_TOPUP: u64 = 1_000_000_000;
@@ -79,9 +78,7 @@ impl AccountMirroringAndIsolation {
     async fn check_absent(&self) -> Result<()> {
         let key = Keypair::new().pubkey();
         ensure!(self.er.account(&key).await?.is_none());
-        self.base.airdrop(&key, FIRST_AIRDROP).await?;
-        self.await_balance(key, FIRST_AIRDROP).await?;
-        Ok(())
+        self.observe_funding(&key, FIRST_AIRDROP, FIRST_AIRDROP).await
     }
 
     /// Requires an already-cloned wallet to observe a later base-chain top-up.
@@ -89,9 +86,25 @@ impl AccountMirroringAndIsolation {
     async fn check_refresh(&self) -> Result<Keypair> {
         let wallet = self.base.funded_payer(FIRST_AIRDROP).await?;
         self.await_balance(wallet.pubkey(), FIRST_AIRDROP).await?;
-        self.base.airdrop(&wallet.pubkey(), SECOND_AIRDROP).await?;
-        self.await_balance(wallet.pubkey(), FIRST_AIRDROP + SECOND_AIRDROP).await?;
+        self.observe_funding(
+            &wallet.pubkey(),
+            SECOND_AIRDROP,
+            FIRST_AIRDROP + SECOND_AIRDROP,
+        )
+        .await?;
         Ok(wallet)
+    }
+
+    async fn observe_funding(&self, address: &Pubkey, airdrop: u64, expected: u64) -> Result<()> {
+        let mut watch = self.er.api().watch_accounts(slice::from_ref(address)).await?;
+        self.base.airdrop(address, airdrop).await?;
+        watch
+            .until("mirror follows base funding", |accounts| {
+                let account = accounts[0].as_ref().context("mirror missing")?;
+                ensure!(account.lamports == expected);
+                Ok(())
+            })
+            .await
     }
 
     /// Delegates a wallet, then ensures base funding cannot overwrite its ER-owned balance.
@@ -100,9 +113,17 @@ impl AccountMirroringAndIsolation {
         let spender = self.base.delegated_payer(funder, self.er.identity(), PAYER_LAMPORTS).await?;
         let initial = self.await_balance(spender.pubkey(), PAYER_LAMPORTS).await?;
         self.base.airdrop(&spender.pubkey(), CHAIN_TOPUP).await?;
-        ensure!(self.er.account(&spender.pubkey()).await?.as_ref() == Some(&initial));
-        time::sleep(FREEZE_SETTLE).await;
-        ensure!(self.er.account(&spender.pubkey()).await?.as_ref() == Some(&initial));
+        self.base
+            .api()
+            .check_for_slots(
+                ISOLATION_SLOTS,
+                "delegated balance stays isolated",
+                async || {
+                    ensure!(self.er.account(&spender.pubkey()).await?.as_ref() == Some(&initial));
+                    Ok(())
+                },
+            )
+            .await?;
         ensure!(
             self.base.api().get_balance(&spender.pubkey()).await? == (PAYER_LAMPORTS + CHAIN_TOPUP)
         );
@@ -186,10 +207,10 @@ impl AccountMirroringAndIsolation {
         ensure!(plain_clone.lamports == plain_on_base.lamports);
         ensure!(plain_clone.owner == crate::program::id());
         ensure!(CellHeader::written_id(&plain_clone.data) == Some(PRE_CLONE_WRITE));
+        let mut watch = self.er.api().watch_accounts(&[plain]).await?;
         self.base.cells(REDLINE, &payer).write(POST_CLONE_WRITE, &[plain]).await?;
-        self.er
-            .api()
-            .await_accounts(&[plain], "base write propagated", |accounts| {
+        watch
+            .until("base write propagated", |accounts| {
                 let account = accounts[0].as_ref().context("plain clone missing")?;
                 ensure!(CellHeader::written_id(&account.data) == Some(POST_CLONE_WRITE));
                 Ok(())

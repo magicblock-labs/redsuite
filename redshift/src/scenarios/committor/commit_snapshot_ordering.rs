@@ -17,7 +17,7 @@ use super::{hold_nonces, write_snapshot};
 use crate::{program::DELEGATION_PROGRAM_ID, ACCOUNT_SPACE, PAYER_LAMPORTS};
 
 const INTERCEPT_TIMEOUT: Duration = Duration::from_secs(60);
-const HOLD_WINDOW: Duration = Duration::from_secs(5);
+const HOLD_SLOTS: u64 = 13;
 const HISTORY_LIMIT: usize = 32;
 const SMALL_SPACE: u32 = ACCOUNT_SPACE;
 const LARGE_SPACE: u32 = 2048;
@@ -236,13 +236,7 @@ impl CommitSnapshotOrdering {
         )
         .await?;
         ensure!(crate::last_commit_id(self.base.as_ref(), &d).await? == (nonce_d + 1));
-        hold_nonces(
-            self.base.as_ref(),
-            &[a, b],
-            &[nonce_a, nonce_b],
-            HOLD_WINDOW,
-        )
-        .await?;
+        hold_nonces(self.base.as_ref(), &[a, b], &[nonce_a, nonce_b], HOLD_SLOTS).await?;
         let buffers_during_hold = own_buffers.len();
         if variant.buffered {
             ensure!(buffers_during_hold > 0);

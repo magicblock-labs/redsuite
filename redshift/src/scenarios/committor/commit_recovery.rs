@@ -14,22 +14,15 @@ use redsuite_core::{
 };
 use signature::Signature;
 use signer::Signer;
-use std::{
-    rc::Rc,
-    slice,
-    time::{Duration, Instant},
-};
-use tokio::time;
+use std::{rc::Rc, slice, time::Duration};
 
 const INTERCEPT_TIMEOUT: Duration = Duration::from_secs(60);
-const BLACKOUT_WINDOW: Duration = Duration::from_secs(5);
-const BLACKOUT_POLL: Duration = Duration::from_millis(200);
+const BLACKOUT_SLOTS: u64 = 13;
 const SUBMISSION_WRITE: u64 = 41;
 const CONFIRMATION_WRITE: u64 = 42;
 const RECONNECT_WRITE: u64 = 43;
 
-const SETTLE_WINDOW: Duration = Duration::from_secs(3);
-const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+const RECOVERY_SLOTS: u64 = 8;
 const BLACKOUT_WRITE: u64 = 52;
 const RECOVERY_WRITE: u64 = 53;
 const RESTART_WRITE: u64 = 54;
@@ -142,18 +135,21 @@ impl CommitFixture {
         probe.release();
         prove_landed(&self.base, &base_signature, &self.account, &snapshot).await?;
         let held = notification_trap.wait(INTERCEPT_TIMEOUT).await?;
-        let blackout_end = Instant::now() + BLACKOUT_WINDOW;
-        loop {
-            ensure!(
-                receipt::receipt_for_target_if_present(self.er.api(), receipt_target)
-                    .await?
-                    .is_none()
-            );
-            if Instant::now() >= blackout_end {
-                break;
-            }
-            time::sleep(BLACKOUT_POLL).await;
-        }
+        self.base
+            .api()
+            .check_for_slots(
+                BLACKOUT_SLOTS,
+                "receipt stays absent during the blackout",
+                async || {
+                    ensure!(
+                        receipt::receipt_for_target_if_present(self.er.api(), receipt_target)
+                            .await?
+                            .is_none()
+                    );
+                    Ok(())
+                },
+            )
+            .await?;
         held.release();
         status_blackout.remove();
         self.await_convergence(&snapshot, &commit_signature).await?;
@@ -255,16 +251,18 @@ impl CommitFixture {
         Ok(CellHeader::try_decode(&account.data)?.value)
     }
 
-    async fn hold_count(&self, cell: &Pubkey, expected: u64, window: Duration) -> Result<()> {
-        let deadline = Instant::now() + window;
-        loop {
-            let count = self.base_count(cell).await?;
-            ensure!(count == expected);
-            if Instant::now() >= deadline {
-                return Ok(());
-            }
-            time::sleep(SAMPLE_INTERVAL).await;
-        }
+    async fn hold_count(&self, cell: &Pubkey, expected: u64, slots: u64) -> Result<()> {
+        self.base
+            .api()
+            .check_for_slots(slots, "base cell count stays unchanged", async || {
+                let count = self.base_count(cell).await?;
+                ensure!(
+                    count == expected,
+                    "{cell}: expected count {expected}, got {count}"
+                );
+                Ok(())
+            })
+            .await
     }
 
     /// Requires successful settlement, using a durable intent ID when
@@ -335,7 +333,7 @@ impl CommitFixture {
             self.base.as_ref(),
             &[self.account],
             &[settled],
-            BLACKOUT_WINDOW,
+            BLACKOUT_SLOTS,
         )
         .await?;
         for rule in confirmations {
@@ -347,7 +345,7 @@ impl CommitFixture {
             self.base.as_ref(),
             &[self.account],
             &[settled],
-            SETTLE_WINDOW,
+            RECOVERY_SLOTS,
         )
         .await?;
         let on_base = self
@@ -431,7 +429,7 @@ impl CommitFixture {
             .await?;
         let confirmations = withhold_confirmations(faults, &landed);
         held.discard();
-        self.hold_count(&cell, 1, BLACKOUT_WINDOW).await?;
+        self.hold_count(&cell, 1, BLACKOUT_SLOTS).await?;
         for rule in confirmations {
             rule.remove();
         }
@@ -440,7 +438,7 @@ impl CommitFixture {
             ensure!(!receipt.base_signatures.is_empty());
             receipt.confirm(self.base.api()).await?;
         }
-        self.hold_count(&cell, 1, SETTLE_WINDOW).await?;
+        self.hold_count(&cell, 1, RECOVERY_SLOTS).await?;
         Ok(())
     }
 }

@@ -67,7 +67,7 @@ pub enum SendError {
     /// The RPC server refused submission; no successful send acknowledgment was received.
     #[error(transparent)]
     Rejected(#[from] RpcError),
-    /// A signature notification reported execution failure after submission was accepted.
+    /// The confirmed transaction failed execution after submission was accepted.
     #[error(transparent)]
     Execution(#[from] TxError),
 }
