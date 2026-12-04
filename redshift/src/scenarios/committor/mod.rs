@@ -1,8 +1,5 @@
 use anyhow::{ensure, Context};
-use std::{
-    slice,
-    time::{Duration, Instant},
-};
+use std::slice;
 
 pub mod commit_recovery;
 pub mod commit_snapshot_ordering;
@@ -21,7 +18,6 @@ use redsuite_core::{
 };
 use signature::Signature;
 use solana_instruction_error::InstructionError;
-use tokio::time;
 
 /// Accepts write-lockout enforcement at admission or execution, not an infrastructure failure.
 fn check_lockout(error: &SendError) -> Result<()> {
@@ -111,17 +107,18 @@ async fn hold_nonces(
     base: &BaseCtx,
     accounts: &[Pubkey],
     expected: &[u64],
-    window: Duration,
+    slots: u64,
 ) -> Result<()> {
-    let deadline = Instant::now() + window;
-    loop {
-        for (account, expected) in accounts.iter().zip(expected) {
-            let nonce = crate::last_commit_id(base, account).await?;
-            ensure!(nonce == *expected);
-        }
-        if Instant::now() >= deadline {
-            return Ok(());
-        }
-        time::sleep(Duration::from_millis(250)).await;
-    }
+    base.api()
+        .check_for_slots(slots, "commit nonces stay unchanged", async || {
+            for (account, expected) in accounts.iter().zip(expected) {
+                let nonce = crate::last_commit_id(base, account).await?;
+                ensure!(
+                    nonce == *expected,
+                    "{account}: expected nonce {expected}, got {nonce}"
+                );
+            }
+            Ok(())
+        })
+        .await
 }

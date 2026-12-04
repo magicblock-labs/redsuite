@@ -17,6 +17,7 @@ const OUTBOX_INTENT_SEED: &[u8] = b"outbox-intent";
 const OUTBOX_INTENT_DISCRIMINATOR: &[u8] = b"obintent";
 const OUTBOX_BUNDLE_BODY: usize = 256;
 const CONTROL_INDEX: u64 = 108;
+const BUFFER_HISTORY_LIMIT: usize = 64;
 
 pub(in super::super) fn outbox_intent_pda(intent_id: u64) -> Pubkey {
     Pubkey::find_program_address(
@@ -355,15 +356,14 @@ impl SettlementAuthorization {
             .iter()
             .position(|key| *key == prepared_cell)
             .context("prepared cell missing")?;
-        let write_trap =
-            faults.intercept(Selector::method("sendTransaction").http().request().account(&buffer));
+        // A one-shot interception only holds the first submission; retries can write
+        // and close the buffer while the hostile probes are still running.
+        let writes =
+            faults.stall(Selector::method("sendTransaction").http().request().account(&buffer));
         initialization.release();
-        let held = write_trap.wait(Duration::from_secs(30)).await?;
-        let write_signature = held.operation.signature()?;
-        ensure!(write_signature != initial_signature);
-        let image = self.base.account(&chunks).await?.context("pending chunks missing")?;
-        ensure!(!Chunks::try_from_slice(&image.data)?.is_complete());
-        ensure!(self.base.account(&prepared_cell).await? == original_base[cell_index]);
+        writes.wait_hit(Duration::from_secs(30)).await?;
+        let original_cell = original_base[cell_index].as_ref();
+        self.check_pending_buffer(&chunks, &prepared_cell, original_cell).await?;
         let intent_id = receipt::scheduled_intent_id(self.er.api(), &signature).await?;
         let mut pending: Vec<_> = self
             .er
@@ -397,8 +397,8 @@ impl SettlementAuthorization {
         bundle.resize(OUTBOX_INTENT_DISCRIMINATOR.len() + OUTBOX_BUNDLE_BODY, 0);
         tracing::debug!(intent_id, %outbox, %buffer, "outbox delivery held during buffer write");
         let stage = ExecutionStage::SingleStage(PendingTransaction {
-            signature: write_signature,
-            blockhash: self.base.api().get_latest_blockhash().await?,
+            signature: initial_signature,
+            blockhash: *transaction.message.recent_blockhash(),
         });
         let operations = [
             (
@@ -508,27 +508,11 @@ impl SettlementAuthorization {
                 self.settle_control(attacker, control, 244 + index as u64, substitution).await?;
             }
         }
-        let image = self.base.account(&chunks).await?.context("pending chunks missing")?;
-        ensure!(!Chunks::try_from_slice(&image.data)?.is_complete());
-        ensure!(self.base.account(&prepared_cell).await? == original_base[cell_index]);
-        held.release();
-        let written = self.base.api().await_transaction(&write_signature).await?;
-        ensure!(transaction_meta(&written)?.err.is_none());
-        let transaction =
-            written.transaction.transaction.decode().context("buffer write decode")?;
-        ensure!(
-            transaction.message.instructions().iter().any(|instruction| {
-                transaction.message.static_account_keys()[instruction.program_id_index as usize]
-                    == committor_interface::ID
-                    && matches!(
-                        CommittorInstruction::try_from_slice(&instruction.data),
-                        Ok(CommittorInstruction::Write { pubkey, commit_id: nonce, .. })
-                            if pubkey == prepared_cell && nonce == commit_id
-                    )
-            })
-        );
+        self.check_pending_buffer(&chunks, &prepared_cell, original_cell).await?;
+        writes.remove();
         let receipt = self.er.check_commit(&self.base, &signature, &large, false).await?;
         receipt.check_success("held large-account commit survives foreign outbox inputs")?;
+        self.check_buffer_write(&buffer, prepared_cell, commit_id).await?;
         ensure!(self.er.local_images(&large).await? == expected);
         ensure!(self.base.accounts(&large).await? == expected_base);
         for image in expected.iter_mut().chain(&mut expected_base) {
@@ -560,6 +544,48 @@ impl SettlementAuthorization {
         ensure!(self.base.accounts(&large).await? == expected_base);
         faults.reset().await?;
         Ok(())
+    }
+
+    async fn check_pending_buffer(
+        &self,
+        chunks: &Pubkey,
+        cell: &Pubkey,
+        original_cell: Option<&Account>,
+    ) -> Result<()> {
+        let image = self.base.account(chunks).await?.context("pending chunks missing")?;
+        ensure!(!Chunks::try_from_slice(&image.data)?.is_complete());
+        ensure!(self.base.account(cell).await?.as_ref() == original_cell);
+        Ok(())
+    }
+
+    /// Matches the confirmed write by account and nonce, since retries can change its signature.
+    async fn check_buffer_write(
+        &self,
+        buffer: &Pubkey,
+        cell: Pubkey,
+        commit_id: u64,
+    ) -> Result<()> {
+        let api = self.base.api();
+        for signature in api.get_signatures_for_address(buffer, BUFFER_HISTORY_LIMIT).await? {
+            let observed = api.await_transaction(&signature).await?;
+            if transaction_meta(&observed)?.err.is_some() {
+                continue;
+            }
+            let tx = observed.transaction.transaction.decode().context("buffer write decode")?;
+            let keys = tx.message.static_account_keys();
+            let writes_buffer = tx.message.instructions().iter().any(|ix| {
+                keys.get(ix.program_id_index as usize) == Some(&committor_interface::ID)
+                    && matches!(
+                        CommittorInstruction::try_from_slice(&ix.data),
+                        Ok(CommittorInstruction::Write { pubkey, commit_id: nonce, .. })
+                            if pubkey == cell && nonce == commit_id
+                    )
+            });
+            if writes_buffer {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("no confirmed write for buffer {buffer} at commit {commit_id}")
     }
 
     /// Confirms that valid buffered settlement still succeeds after hostile buffer operations.

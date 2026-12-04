@@ -1,7 +1,4 @@
-use std::{
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::rc::Rc;
 
 use anyhow::{ensure, Context};
 use keypair::Keypair;
@@ -13,7 +10,6 @@ use redsuite_core::{
     system, topology, BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
 use signer::Signer;
-use tokio::time;
 use tracing::instrument;
 
 use crate::{
@@ -24,8 +20,7 @@ use crate::{
 const ER_WRITE: u64 = 700;
 const WALLET_LAMPORTS: u64 = 1_000_000_000;
 const CYCLE_SPEND: u64 = 1_000;
-const CONTINUITY_WINDOW: Duration = Duration::from_secs(2);
-const CONTINUITY_STEP: Duration = Duration::from_millis(50);
+const CONTINUITY_SLOTS: u64 = 5;
 
 /// Checks selective snapshot settlement and atomic base-chain redelegation continuity.
 pub struct SettlementCloneControls {
@@ -161,11 +156,17 @@ impl SettlementCloneControls {
         self.base
             .submit_and_confirm_with(&self.payer, &[&validator, wallet], &cycle)
             .await?;
-        let continuity_deadline = Instant::now() + CONTINUITY_WINDOW;
-        while Instant::now() < continuity_deadline {
-            ensure!(self.er.account(&wallet.pubkey()).await?.is_some());
-            time::sleep(CONTINUITY_STEP).await;
-        }
+        self.base
+            .api()
+            .check_for_slots(
+                CONTINUITY_SLOTS,
+                "the cycled wallet stays on the ER",
+                async || {
+                    ensure!(self.er.account(&wallet.pubkey()).await?.is_some());
+                    Ok(())
+                },
+            )
+            .await?;
         let wallet_on_base = self
             .base
             .account(&wallet.pubkey())
