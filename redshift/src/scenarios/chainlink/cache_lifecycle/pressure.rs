@@ -211,7 +211,7 @@ impl CacheLifecycle {
         Ok(())
     }
 
-    /// A delayed stale response must not replace the newer subscription image.
+    /// A subscription update queued during cold acquisition must survive the older snapshot.
     #[instrument(skip_all, err)]
     async fn stale_fetch(
         &self,
@@ -223,34 +223,48 @@ impl CacheLifecycle {
         let mirror = &[target];
         let pending = accounts.pending();
         ensure!(er.local_accounts(&ACCOUNT_OWNERS, mirror).await?[0].is_none());
-        let registered = self
-            .faults
-            .observe(Selector::method("accountSubscribe").ws().response().account(&target));
-        let fetch = Selector::methods(&FETCHES).http().response().account(&target);
-        let old = self.faults.intercept(fetch.clone());
+        let before = self.base.cells(REDLINE, &accounts.funder).read(&target).await?.value;
         let latest = BASE_REFRESH + 1;
-        let (read, retries) = try_join(er.account(&target), async {
+        let fetch = Selector::methods(&FETCHES).http().account(&target);
+        let requests = self.faults.observe(fetch.clone().request());
+        let old = self.faults.intercept(fetch.response());
+        let notification = self
+            .faults
+            .observe(Selector::method("accountNotification").ws().notification().account(&target));
+        let (read, ()) = try_join(er.account(&target), async {
             let old = old.wait(TIMEOUT).await?;
-            // A later HTTP retry must not supply the value we expect from the subscription.
-            let retries = self.faults.stall(fetch);
-            registered.wait_hit(TIMEOUT).await.context("cold mirror subscribe reply")?;
-            registered.remove();
-            let notification = self.faults.observe(
-                Selector::method("accountNotification").ws().notification().account(&target),
-            );
-            self.base.cells(REDLINE, &accounts.funder).write(latest, mirror).await?;
-            notification.wait_hit(TIMEOUT).await.context("cold mirror receives an update")?;
+            let cells = self.base.cells(REDLINE, &accounts.funder);
+            try_join(cells.write(latest, mirror), async {
+                notification.wait_hit(TIMEOUT).await.context("cold mirror receives an update")?;
+                // The fetch owns the same lease that the update needs. Wait for the wire
+                // notification, not the local write, before letting the fetch finish.
+                old.release();
+                Result::Ok(())
+            })
+            .await?;
             notification.remove();
-            await_local_value(er, "newer value arrives before stale fetch", mirror, latest).await?;
-            let resumed = progress.sent.notified();
-            old.release();
-            time::timeout(TIMEOUT, resumed).await.context("warmed traffic recovers")?;
-            Ok(retries)
+            Ok(())
         })
         .await?;
-        ensure!(crate::account_id(read) == Some(latest));
-        await_local_value(er, "stale fetch leaves mirror unchanged", mirror, latest).await?;
-        retries.remove();
+        let value = crate::account_id(read);
+        ensure!(
+            value == Some(before) || value == Some(latest),
+            "unexpected cold mirror: {value:?}"
+        );
+        await_local_value(
+            er,
+            "queued update survives the stale snapshot",
+            mirror,
+            latest,
+        )
+        .await?;
+        ensure!(
+            requests.hits() == 1,
+            "cold mirror retried its fetch; HTTP may have supplied the newer value"
+        );
+        requests.remove();
+        let resumed = progress.sent.notified();
+        time::timeout(TIMEOUT, resumed).await.context("warmed traffic recovers")?;
         ensure!(self
             .base
             .accounts(pending)
