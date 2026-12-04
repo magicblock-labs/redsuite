@@ -20,14 +20,11 @@ use redsuite_core::{
 use signature::Signature;
 use signer::Signer;
 use solana_instruction_error::InstructionError;
-use std::{
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::rc::Rc;
 use tokio::time;
 use transaction::versioned::VersionedTransaction;
 
-const OBSERVE: Duration = Duration::from_millis(250);
+const OBSERVE_SLOTS: u64 = 5;
 
 /// Local-only and base images of the same ordered keys, taken before a hostile probe.
 pub(super) struct Snapshot {
@@ -132,23 +129,26 @@ impl Fixture {
 
     /// Watches for delayed effects as well as immediate mutation after a refused probe.
     pub(super) async fn unchanged(&self, before: &Snapshot) -> Result<()> {
-        let until = Instant::now() + OBSERVE;
-        loop {
-            ensure!(
-                self.er.local_images(&before.keys).await? == before.local,
-                "protected local accounts changed: {:?}",
-                before.keys
-            );
-            ensure!(
-                base_accounts(&self.base, &before.keys).await? == before.base,
-                "protected base accounts changed: {:?}",
-                before.keys
-            );
-            if Instant::now() >= until {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        self.er
+            .api()
+            .check_for_slots(
+                OBSERVE_SLOTS,
+                "rejected probe leaves accounts unchanged",
+                async || {
+                    ensure!(
+                        self.er.local_images(&before.keys).await? == before.local,
+                        "protected local accounts changed: {:?}",
+                        before.keys
+                    );
+                    ensure!(
+                        base_accounts(&self.base, &before.keys).await? == before.base,
+                        "protected base accounts changed: {:?}",
+                        before.keys
+                    );
+                    Ok(())
+                },
+            )
+            .await
     }
 
     /// Builds a valid cell update with optional readonly inputs for one-variable mutations.

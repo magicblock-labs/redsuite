@@ -1,9 +1,5 @@
-use std::{
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{rc::Rc, time::Duration};
 
-use account::Account;
 use anyhow::{ensure, Context};
 use instruction::AccountMeta;
 use keypair::Keypair;
@@ -18,12 +14,8 @@ use redsuite_core::{
     topology::RestartConfig,
     BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
-use signature::Signature;
 use signer::Signer;
-use tokio::{
-    task::{self, JoinHandle},
-    time,
-};
+use tokio::{task::JoinSet, time};
 
 use crate::PAYER_LAMPORTS;
 
@@ -33,11 +25,10 @@ const ACTION_COUNT: u8 = 7;
 const CONCURRENT_READS: usize = 16;
 const CONCURRENT_SUBMISSIONS: usize = 8;
 const INTERCEPT_TIMEOUT: Duration = Duration::from_secs(30);
-const HOLD_WINDOW: Duration = Duration::from_millis(2_500);
-const STEADY_WINDOW: Duration = Duration::from_secs(4);
-const RECOVERY_WINDOW: Duration = Duration::from_secs(6);
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(20);
-const POLL: Duration = Duration::from_millis(200);
+const HELD_SLOTS: u64 = 6;
+const STEADY_SLOTS: u64 = 10;
+const RECOVERY_SLOTS: u64 = 15;
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Value and revision together distinguish a single action from repeated identical writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,10 +37,19 @@ struct CellState {
     revision: u64,
 }
 
-/// Competing client discovery paths kept alive while activation's dependency fetch is held.
-struct Discovery {
-    reads: Vec<JoinHandle<Result<Option<Account>>>>,
-    submissions: Vec<JoinHandle<Result<Signature>>>,
+impl CellState {
+    fn decode(data: &[u8]) -> Result<Self> {
+        let cell = CellHeader::try_decode(data)?;
+        Ok(Self {
+            value: cell.value,
+            revision: cell.revision,
+        })
+    }
+
+    fn check(self, expected: Self) -> Result<()> {
+        ensure!(self == expected, "expected {expected:?}, got {self:?}");
+        Ok(())
+    }
 }
 
 /// One activation target and the actors needed to race its discovery and observe its effects.
@@ -64,14 +64,8 @@ struct Activation<'a> {
 
 impl Activation<'_> {
     async fn state(&self) -> Result<CellState> {
-        let er = &self.er;
-        let cell = &self.cell;
-        let account = er.account(cell).await?.context("the cell vanished from the er")?;
-        let decoded = CellHeader::try_decode(&account.data)?;
-        Ok(CellState {
-            value: decoded.value,
-            revision: decoded.revision,
-        })
+        let account = self.er.account(&self.cell).await?.context("activation cell missing")?;
+        CellState::decode(&account.data)
     }
 
     async fn await_cell(&self, expected: CellState, what: &str) -> Result<()> {
@@ -79,28 +73,23 @@ impl Activation<'_> {
             .api()
             .await_accounts(&[self.cell], what, |accounts| {
                 let account = accounts[0].as_ref().context("activation cell missing")?;
-                let cell = CellHeader::try_decode(&account.data)?;
-                ensure!(
-                    CellState {
-                        value: cell.value,
-                        revision: cell.revision
-                    } == expected
-                );
-                Ok(())
+                CellState::decode(&account.data)?.check(expected)
             })
             .await
     }
+
     /// Watches for delayed duplicate activation, not just the first correct value.
-    async fn hold_steady(&self, expected: CellState, window: Duration) -> Result<()> {
-        let started = Instant::now();
-        while started.elapsed() < window {
-            ensure!(self.state().await? == expected);
-            time::sleep(POLL).await;
-        }
-        Ok(())
+    async fn hold_steady(&self, expected: CellState, slots: u64) -> Result<()> {
+        self.base
+            .api()
+            .check_for_slots(slots, "activation cell stays unchanged", async || {
+                self.state().await?.check(expected)
+            })
+            .await
     }
+
     /// Delegates a trigger whose activation body either updates the cell or deliberately fails.
-    async fn delegate_trigger(&self, dependency: &Pubkey, fail: bool) -> Result<Keypair> {
+    async fn delegate_trigger(&self, dependency: &Pubkey, fail: bool) -> Result<Pubkey> {
         let mut action = if fail {
             REDSHIFT.batch().writable(&[self.cell]).fail(0).build()
         } else {
@@ -127,40 +116,38 @@ impl Activation<'_> {
                 &[system::assign(&trigger.pubkey(), &dlp::dlp_id()), delegate],
             )
             .await?;
-        Ok(trigger)
+        Ok(trigger.pubkey())
     }
-    /// Races reads and submissions while a required dependency prevents activation completion.
-    async fn race_discovery(&self, trigger: &Pubkey, before: CellState) -> Result<Discovery> {
-        let started = Instant::now();
+
+    /// Competing requests that can independently discover the activation target.
+    fn spawn_discovery_probes(&self, trigger: Pubkey) -> JoinSet<()> {
         let sender = self.er.sender(self.er_payer.clone());
-        let trigger = *trigger;
-        let mut reads = Vec::with_capacity(CONCURRENT_READS);
+        let mut probes = JoinSet::new();
         for _ in 0..CONCURRENT_READS {
             let api = self.er.api().clone();
-            reads.push(task::spawn_local(
-                async move { api.get_account(&trigger).await },
-            ));
+            probes.spawn_local(async move {
+                let _ = api.get_account(&trigger).await;
+            });
         }
-        let mut submissions = Vec::with_capacity(CONCURRENT_SUBMISSIONS);
         for _ in 0..CONCURRENT_SUBMISSIONS {
             let sender = sender.clone();
-            submissions.push(task::spawn_local(async move {
-                sender
+            probes.spawn_local(async move {
+                let _ = sender
                     .submit_fresh(&[system::transfer(&sender.payer().pubkey(), &trigger, 1)])
-                    .await
-            }));
+                    .await;
+            });
         }
+        probes
+    }
+
+    async fn notify_trigger(&self, trigger: &Pubkey) -> Result<()> {
         self.base
             .submit_and_confirm(
                 self.funder,
-                &[system::transfer(&self.funder.pubkey(), &trigger, 1)],
+                &[system::transfer(&self.funder.pubkey(), trigger, 1)],
             )
             .await?;
-        while started.elapsed() < HOLD_WINDOW {
-            ensure!(self.state().await? == before);
-            time::sleep(POLL).await;
-        }
-        Ok(Discovery { reads, submissions })
+        Ok(())
     }
 
     /// Releases the blocked dependency, requiring one action effect or failed-activation rescue.
@@ -174,14 +161,24 @@ impl Activation<'_> {
         let stall = self.faults.stall(selector);
         let trigger = self.delegate_trigger(&dependency, fail).await?;
         stall.wait_hit(INTERCEPT_TIMEOUT).await?;
-        let discovery = self.race_discovery(&trigger.pubkey(), before).await?;
+        let mut probes = self.spawn_discovery_probes(trigger);
+        self.notify_trigger(&trigger).await?;
+        self.hold_steady(before, HELD_SLOTS).await?;
         stall.remove();
-        discovery.settle().await;
+        // Probe RPC outcomes aren't the oracle, but they must not outlive this activation.
+        time::timeout(DRAIN_TIMEOUT, async {
+            while let Some(probe) = probes.join_next().await {
+                probe?;
+            }
+            Ok::<_, tokio::task::JoinError>(())
+        })
+        .await
+        .context("activation discovery probes did not drain")??;
         if fail {
             self.base
                 .api()
                 .await_accounts(
-                    &[trigger.pubkey()],
+                    &[trigger],
                     "the failed activation completes the rescue undelegation on base",
                     |accounts| {
                         let owner = accounts[0].as_ref().map(|account| account.owner);
@@ -190,7 +187,7 @@ impl Activation<'_> {
                     },
                 )
                 .await?;
-            ensure!(self.state().await? == before);
+            self.state().await?.check(before)?;
         } else {
             let expected = CellState {
                 value: before.value + u64::from(ACTION_COUNT),
@@ -201,22 +198,9 @@ impl Activation<'_> {
                 "the released activation applies the cell action exactly once",
             )
             .await?;
-            ensure!(self.er.account(&trigger.pubkey()).await?.is_some());
+            ensure!(self.er.account(&trigger).await?.is_some());
         }
-        Ok(trigger.pubkey())
-    }
-}
-
-impl Discovery {
-    /// Lets discovery probes settle without treating their individual transport
-    /// results as the oracle.
-    async fn settle(self) {
-        for read in self.reads {
-            let _ = time::timeout(SETTLE_TIMEOUT, read).await;
-        }
-        for submission in self.submissions {
-            let _ = time::timeout(SETTLE_TIMEOUT, submission).await;
-        }
+        Ok(trigger)
     }
 }
 
@@ -263,42 +247,27 @@ impl Scenario for ActivationSingleShot {
             value: u64::from(ACTION_COUNT),
             revision: 1,
         };
-        activation.hold_steady(applied, STEADY_WINDOW).await?;
+        activation.hold_steady(applied, STEADY_SLOTS).await?;
 
-        self.base
-            .submit_and_confirm(&funder, &[system::transfer(&funder.pubkey(), &trigger, 1)])
-            .await?;
+        activation.notify_trigger(&trigger).await?;
         self.faults.disconnect(Transport::Http);
         self.faults.disconnect(Transport::Ws);
-        self.base
-            .submit_and_confirm(&funder, &[system::transfer(&funder.pubkey(), &trigger, 1)])
-            .await?;
-        activation.hold_steady(applied, STEADY_WINDOW).await?;
+        activation.notify_trigger(&trigger).await?;
+        activation.hold_steady(applied, STEADY_SLOTS).await?;
 
         let restart = self.er.restart(RestartConfig::default()).await?;
         ensure!(restart.exit_code == Some(0));
-        let er = &self.er;
-        let activation = Activation {
-            base: &self.base,
-            faults: &self.faults,
-            er,
-            funder: &funder,
-            er_payer: &er_payer,
-            cell,
-        };
         activation
             .await_cell(
                 applied,
                 "the restarted er serves the cell with the action applied",
             )
             .await?;
-        self.base
-            .submit_and_confirm(&funder, &[system::transfer(&funder.pubkey(), &trigger, 1)])
-            .await?;
-        activation.hold_steady(applied, RECOVERY_WINDOW).await?;
+        activation.notify_trigger(&trigger).await?;
+        activation.hold_steady(applied, RECOVERY_SLOTS).await?;
 
         activation.run(true).await?;
-        activation.hold_steady(applied, STEADY_WINDOW).await?;
+        activation.hold_steady(applied, STEADY_SLOTS).await?;
 
         self.faults.reset().await?;
         Ok(())

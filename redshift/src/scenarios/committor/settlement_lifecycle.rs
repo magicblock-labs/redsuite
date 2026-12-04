@@ -1,9 +1,10 @@
-use std::{rc::Rc, slice, time::Duration};
+use std::rc::Rc;
 
 use anyhow::{ensure, Context};
 use instruction::Instruction;
 use keypair::Keypair;
 use pubkey::Pubkey;
+use redshift_interface::ID as REDSHIFT_ID;
 use redsuite_core::{
     api::{transaction_logs, transaction_meta, TxError},
     prep,
@@ -16,16 +17,13 @@ use redsuite_core::{
 use signature::Signature;
 use signer::Signer;
 use solana_instruction_error::InstructionError;
-use tokio::time;
 use tracing::instrument;
 
 use super::check_lockout;
 use crate::{program::DELEGATION_PROGRAM_ID, PAYER_LAMPORTS};
 
 const LARGE_ACCOUNT_SPACE: u32 = 2 * 1024;
-const ER_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
-const REDELEGATE_SETTLE: Duration = Duration::from_secs(2);
-const ROLLBACK_SETTLE: Duration = Duration::from_millis(1500);
+const ROLLBACK_SLOTS: u64 = 30;
 const MOD_AFTER_REFUSAL: &str = "instruction modified data of an account it does not own";
 const TWICE_REFUSAL: &str = "is required to be writable and delegated in order to be undelegated";
 
@@ -39,6 +37,34 @@ pub struct SettlementLifecycle {
 
 fn decoded_count(data: &[u8]) -> Result<u64> {
     Ok(CellHeader::try_decode(data)?.value)
+}
+
+async fn await_cell_count(
+    chain: &impl ChainCtx,
+    pdas: &[Pubkey],
+    owner: Pubkey,
+    count: u64,
+    what: &str,
+) -> Result<()> {
+    chain
+        .api()
+        .await_accounts(pdas, what, |accounts| {
+            for (pda, account) in pdas.iter().zip(accounts) {
+                let account = account.as_ref().with_context(|| format!("cell {pda} missing"))?;
+                ensure!(
+                    account.owner == owner,
+                    "cell {pda} has owner {}, expected {owner}",
+                    account.owner
+                );
+                let actual = decoded_count(&account.data)?;
+                ensure!(
+                    actual == count,
+                    "cell {pda} has count {actual}, expected {count}"
+                );
+            }
+            Ok(())
+        })
+        .await
 }
 
 impl Scenario for SettlementLifecycle {
@@ -102,7 +128,7 @@ impl SettlementLifecycle {
                 "base undelegation and request cleanup",
                 |accounts| {
                     let account = accounts[0].as_ref().context("missing cell")?;
-                    ensure!(account.owner == redshift_interface::ID);
+                    ensure!(account.owner == REDSHIFT_ID);
                     ensure!(account.data == snapshot.data);
                     ensure!(account.lamports == snapshot.lamports);
                     ensure!(accounts[1].is_none());
@@ -121,22 +147,14 @@ impl SettlementLifecycle {
         count: u64,
     ) -> Result<CommitReceipt> {
         let undelegates = matches!(mode, SettlementMode::Undelegate);
-        let owner = if undelegates { redshift_interface::id() } else { DELEGATION_PROGRAM_ID };
+        let owner = if undelegates { REDSHIFT_ID } else { DELEGATION_PROGRAM_ID };
         let commit_receipt =
             self.er.check_commit(self.base.as_ref(), signature, pdas, undelegates).await?;
         if !commit_receipt.failure_is_duplicate_rejection() {
             ensure!(commit_receipt.base_signatures.len() == 1);
         }
+        await_cell_count(self.base.as_ref(), pdas, owner, count, "base settlement").await?;
         for pda in pdas {
-            self.base
-                .api()
-                .await_accounts(slice::from_ref(pda), "base settlement", |accounts| {
-                    let account = accounts[0].as_ref().context("settled cell absent from base")?;
-                    ensure!(account.owner == owner);
-                    ensure!(decoded_count(&account.data)? == count);
-                    Ok(())
-                })
-                .await?;
             let on_er = self
                 .er
                 .account(pda)
@@ -191,7 +209,14 @@ impl SettlementLifecycle {
             ensure!(decoded_count(&on_base.data)? == 3);
         }
 
-        time::sleep(REDELEGATE_SETTLE).await;
+        await_cell_count(
+            &self.er,
+            &pdas,
+            REDSHIFT_ID,
+            3,
+            "ER mirrors base writes after undelegation",
+        )
+        .await?;
         let redelegate: Vec<_> = cells
             .iter()
             .map(|cell| {
@@ -228,20 +253,16 @@ impl SettlementLifecycle {
         }
 
         for cell in &cells {
-            wait::retry(
-                "ER writes after redelegation",
-                ER_WRITE_TIMEOUT,
-                async || {
-                    self.er
-                        .submit_and_confirm(
-                            er_fee_payer,
-                            &[REDSHIFT.batch().add(&[cell.address], 1).build()],
-                        )
-                        .await
-                },
-            )
-            .await
-            .with_context(|| format!("writing redelegated cell {}", cell.address))?;
+            self.er
+                .await_delegated(&cell.address, "the ER activates the redelegated cell")
+                .await?;
+            self.er
+                .submit_and_confirm(
+                    er_fee_payer,
+                    &[REDSHIFT.batch().add(&[cell.address], 1).build()],
+                )
+                .await
+                .with_context(|| format!("writing redelegated cell {}", cell.address))?;
             let on_er = self
                 .er
                 .account(&cell.address)
@@ -545,7 +566,8 @@ impl SettlementLifecycle {
         let receipt_target = receipt::receipt_target_in_logs(logs)
             .context("the failed tx logs carry no receipt target")?
             .after_slot(tx.slot);
-        time::sleep(ROLLBACK_SETTLE).await;
+        // Check history after the ledger has advanced beyond the failed transaction.
+        self.er.api().await_slot(tx.slot + ROLLBACK_SLOTS).await?;
         receipt::ensure_receipt_absent(self.er.api(), receipt_target, &payer.pubkey()).await?;
         Ok(())
     }

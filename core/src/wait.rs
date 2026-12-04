@@ -31,6 +31,40 @@ pub fn when<T: Debug>(ready: bool, observed: T) -> ControlFlow<T, Error> {
     }
 }
 
+/// Samples authoritative state immediately and until it reaches an explicit condition.
+/// Polling only paces reads; elapsed time can fail an observation, never satisfy it.
+pub async fn observe<T>(
+    what: &str,
+    timeout: Duration,
+    probe: impl AsyncFnMut() -> Result<ControlFlow<T, Error>>,
+) -> Result<T> {
+    observe_every(what, timeout, RETRY_INTERVAL, probe).await
+}
+
+pub(crate) async fn observe_every<T>(
+    what: &str,
+    timeout: Duration,
+    interval: Duration,
+    mut probe: impl AsyncFnMut() -> Result<ControlFlow<T, Error>>,
+) -> Result<T> {
+    let mut pending = None;
+    let result = time::timeout(timeout, async {
+        loop {
+            match probe().await? {
+                Break(value) => return Result::Ok(value),
+                Continue(reason) => pending = Some(reason),
+            }
+            time::sleep(interval).await;
+        }
+    })
+    .await;
+    match result {
+        Ok(result) => result.with_context(|| what.to_owned()),
+        Err(elapsed) => Err(pending.unwrap_or_else(|| elapsed.into()))
+            .with_context(|| format!("{what} after {timeout:?}")),
+    }
+}
+
 /// Retry failed attempts without cancelling an in-flight operation.
 pub async fn retry<T>(
     what: &str,

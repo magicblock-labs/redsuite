@@ -198,8 +198,8 @@ impl WalletStream<'_> {
         confirmations.subscribe(1, &immediate_tx.signatures[0]).await?;
         self.sender.submit_prepared(&immediate_tx).await?;
         confirmations.await_id(1).await.context("signature notification never fired")?;
+        // `transfer` already confirms, so the second subscription is registered after execution.
         let (delayed_signature, _) = self.transfer(8_888).await?;
-        tokio::time::sleep(Duration::from_millis(50)).await;
         confirmations.subscribe(2, &delayed_signature).await?;
         confirmations.await_id(2).await.context(
             "delayed signature subscription never fired for an already-confirmed signature",
