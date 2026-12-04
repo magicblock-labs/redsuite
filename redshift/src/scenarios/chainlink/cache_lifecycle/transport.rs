@@ -36,13 +36,23 @@ impl CacheLifecycle {
         check_value(&images, ER_WRITE)?;
 
         let settlement = hold_undelegation(er, &self.faults, &funder, pending, TIMEOUT).await?;
-        wait::retry("gRPC mirror coverage before WebSocket loss", TIMEOUT, async || {
-            let metrics = er.scrape_metrics().await?;
-            let both = metrics.get("engine_chainsync_coverage{coverage=\"both\"}").unwrap_or_default();
-            let ws_only = metrics.get("engine_chainsync_coverage{coverage=\"ws_only\"}").unwrap_or_default();
-            ensure!(both >= cloned.len() as f64 && ws_only == 0.0, "coverage: {both} both, {ws_only} WebSocket-only");
-            Ok(())
-        })
+        wait::retry(
+            "gRPC mirror coverage before WebSocket loss",
+            TIMEOUT,
+            async || {
+                let metrics = er.scrape_metrics().await?;
+                let both =
+                    metrics.get("engine_chainsync_coverage{coverage=\"both\"}").unwrap_or_default();
+                let ws_only = metrics
+                    .get("engine_chainsync_coverage{coverage=\"ws_only\"}")
+                    .unwrap_or_default();
+                ensure!(
+                    both >= cloned.len() as f64 && ws_only == 0.0,
+                    "coverage: {both} both, {ws_only} WebSocket-only"
+                );
+                Ok(())
+            },
+        )
         .await?;
         self.blackout_discovery(&keys);
         finish_undelegation(&self.base, settlement, pending, &images).await?;
@@ -59,8 +69,13 @@ impl CacheLifecycle {
         await_released(er, pending).await?;
 
         self.faults.reset().await?;
-        await_fetched_value(er, "released accounts reacquire base state", pending, BASE_REWRITE)
-            .await?;
+        await_fetched_value(
+            er,
+            "released accounts reacquire base state",
+            pending,
+            BASE_REWRITE,
+        )
+        .await?;
 
         ensure!(
             cache_evictions(er).await? == evictions_before,

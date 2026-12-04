@@ -71,12 +71,11 @@ impl Faults {
         self.state.borrow_mut().timeline.account = Some(account.to_string());
     }
 
-    /// Cut the current WS connections only with an active account watch, then require
-    /// that watch on a replacement connection.
-    pub async fn reconnect_ws_account(&self, account: &Pubkey, timeout: Duration) -> Result<()> {
+    /// Cut the current WS connections only with an active account watch, returning the cut generation.
+    pub async fn cut_ws_account(&self, account: &Pubkey, timeout: Duration) -> Result<u64> {
         let account = account.to_string();
         let changed = self.runtime.borrow().ws.changed.clone();
-        let cut = wait::on_change(&changed, timeout, "live WS account watch", || {
+        wait::on_change(&changed, timeout, "live WS account watch", || {
             let mut runtime = self.runtime.borrow_mut();
             if !runtime.ws.watching(&account, 0) {
                 return Ok(None);
@@ -87,7 +86,18 @@ impl Faults {
             Ok(Some(cut))
         })
         .await
-        .with_context(|| format!("no live WS account watch for {account}; fault not injected"))?;
+        .with_context(|| format!("no live WS account watch for {account}; fault not injected"))
+    }
+
+    /// Require an account watch on a connection opened after the cut.
+    pub async fn await_ws_account(
+        &self,
+        account: &Pubkey,
+        cut: u64,
+        timeout: Duration,
+    ) -> Result<()> {
+        let account = account.to_string();
+        let changed = self.runtime.borrow().ws.changed.clone();
         wait::on_change(
             &changed,
             timeout,

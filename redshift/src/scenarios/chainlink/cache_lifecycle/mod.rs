@@ -92,7 +92,7 @@ impl CacheLifecycle {
     /// Isolate gRPC discovery without disturbing the committor's signature subscriptions.
     fn blackout_discovery(&self, keys: &[Pubkey]) {
         for key in keys {
-            self.faults.stall(fetch_replies(key));
+            self.faults.stall(account_fetch(key).response());
         }
         self.faults.discard_notifications(Selector::methods(&[
             "accountNotification",
@@ -118,10 +118,9 @@ const ER_WRITE: u64 = 700;
 const BASE_REWRITE: u64 = 900;
 const BASE_REFRESH: u64 = 901;
 
-fn fetch_replies(key: &Pubkey) -> Selector {
+fn account_fetch(key: &Pubkey) -> Selector {
     Selector::methods(&["getAccountInfo", "getMultipleAccounts"])
         .http()
-        .response()
         .account(key)
 }
 
@@ -201,7 +200,7 @@ async fn await_local_value(
 
 async fn await_released(er: &ErCtx, keys: &[Pubkey]) -> Result<()> {
     er.api()
-        .await_query("undelegated accounts leave the resident cache", async || {
+        .await_query("accounts leave the resident cache", async || {
             let accounts = er.local_accounts(&ACCOUNT_OWNERS, keys).await?;
             let resident = accounts.iter().filter(|account| account.is_some()).count();
             Ok(wait::when(resident == 0, resident))
@@ -214,7 +213,10 @@ async fn await_released(er: &ErCtx, keys: &[Pubkey]) -> Result<()> {
 async fn await_fetched_value(er: &ErCtx, what: &str, keys: &[Pubkey], expected: u64) -> Result<()> {
     er.api()
         .await_query(what, async || {
-            Ok(wait::check(check_value(&er.accounts(keys).await?, expected)))
+            Ok(wait::check(check_value(
+                &er.accounts(keys).await?,
+                expected,
+            )))
         })
         .await
 }
