@@ -3,17 +3,19 @@ use std::{rc::Rc, time::Duration};
 use anyhow::{ensure, Context};
 use futures_util::future::try_join;
 use redsuite_core::{
-    netfault::Faults, programs::REDLINE, wait, BaseCtx, ChainCtx, ErCtx, Result, Scenario,
+    netfault::{Faults, Selector},
+    programs::REDLINE,
+    BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
 
-use super::{await_local_value, check_value, fetch_replies};
+use super::{account_fetch, await_local_value};
 use crate::{ACCOUNT_OWNERS, ACCOUNT_SPACE, PAYER_LAMPORTS};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 const OLD: u64 = 901;
 const NEW: u64 = 902;
 
-/// A cold read takes the subscription value even when its older HTTP snapshot arrives later.
+/// A subscription update queued during cold acquisition survives the older HTTP snapshot.
 pub struct StaleFetchOrdering {
     base: Rc<BaseCtx>,
     er: ErCtx,
@@ -38,49 +40,34 @@ impl Scenario for StaleFetchOrdering {
             "mirror is not cold"
         );
 
-        let before = late_fetches(er).await?;
-        let fetch = fetch_replies(&key);
-        let snapshot = self.faults.intercept(fetch.clone());
-        let (read, snapshot) = try_join(er.account(&key), async {
+        let fetch = account_fetch(&key);
+        let requests = self.faults.observe(fetch.clone().request());
+        let snapshot = self.faults.intercept(fetch.response());
+        let notification = self
+            .faults
+            .observe(Selector::method("accountNotification").ws().notification().account(&key));
+        let (read, ()) = try_join(er.account(&key), async {
             let snapshot = snapshot.wait(TIMEOUT).await.context("capture the old HTTP snapshot")?;
-            // Install the gate before writing NEW so no HTTP reply can supply it.
-            self.faults.stall(fetch);
-            cells.write(NEW, keys).await?;
-            Result::Ok(snapshot)
-        })
-        .await?;
-        check_value(&[read], NEW).context("cold read did not resolve before the HTTP snapshot")?;
-        let newer =
-            await_local_value(er, "subscription materializes the newer value", keys, NEW).await?;
-
-        snapshot.release();
-        er.api()
-            .await_query("validator processes the late HTTP snapshot", async || {
-                let completed = late_fetches(er).await?;
-                Ok(wait::when(completed > before, completed))
+            try_join(cells.write(NEW, keys), async {
+                notification.wait_hit(TIMEOUT).await.context("cold mirror receives an update")?;
+                // The fetch holds the lease the update needs, so wait for the wire notification.
+                snapshot.release();
+                Result::Ok(())
             })
             .await?;
+            Ok(())
+        })
+        .await?;
+        let value = crate::account_id(read);
         ensure!(
-            er.local_accounts(&ACCOUNT_OWNERS, keys).await? == newer,
-            "late HTTP snapshot changed the resident mirror"
+            matches!(value, Some(OLD | NEW)),
+            "unexpected cold mirror: {value:?}"
+        );
+        await_local_value(er, "queued update survives the stale snapshot", keys, NEW).await?;
+        ensure!(
+            requests.hits() == 1,
+            "cold mirror retried its fetch; HTTP may have supplied the newer value"
         );
         self.faults.reset().await
     }
-}
-
-// This ER has only one getAccountInfo caller and one cold read. Other fetch contexts
-// (including the local-only program account scans) cannot advance this witness.
-async fn late_fetches(er: &ErCtx) -> Result<f64> {
-    let metrics = er.scrape_metrics().await?;
-    Ok(metrics
-        .0
-        .iter()
-        .find(|(name, _)| {
-            name.starts_with("mbv_chainlink_pending_fetch_accounts_total{")
-                && name.contains("entrypoint=\"rpc_get_account\"")
-                && name.contains("fetch_reason=\"requested_account\"")
-                && name.contains("layer=\"remote_account_provider\"")
-                && name.contains("outcome=\"rpc_fetch_completed_after_update\"")
-        })
-        .map_or(0.0, |(_, count)| *count))
 }

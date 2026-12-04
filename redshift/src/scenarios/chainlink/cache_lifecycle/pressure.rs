@@ -150,11 +150,21 @@ impl CacheLifecycle {
             .await
             .context("ER did not release the completed undelegation within the deadline")??;
         self.faults.reset().await?;
-        await_fetched_value(er, "released accounts reacquire base state", pending, BASE_REWRITE)
-            .await?;
+        await_fetched_value(
+            er,
+            "released accounts reacquire base state",
+            pending,
+            BASE_REWRITE,
+        )
+        .await?;
         cells.write(BASE_REFRESH, readonly).await?;
-        await_fetched_value(er, "final readonly mirror synchronized", readonly, BASE_REFRESH)
-            .await?;
+        await_fetched_value(
+            er,
+            "final readonly mirror synchronized",
+            readonly,
+            BASE_REFRESH,
+        )
+        .await?;
         let local = er.local_accounts(&ACCOUNT_OWNERS, readonly).await?;
         // Readonly entries may be evicted after the fetch.
         for local in local.into_iter().flatten() {
