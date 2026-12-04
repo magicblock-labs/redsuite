@@ -25,11 +25,11 @@ fn deliver(
 ) -> result::Result<(), ()> {
     let message = match decision {
         Decision::Discard => return Ok(()),
-        Decision::Reject(code, message) => {
+        Decision::Reject(message) => {
             if rpc::subscription(parsed).is_some() {
                 return Ok(());
             }
-            Message::Text(rpc::rejection(parsed, code, &message).into())
+            Message::Text(rpc::rejection(parsed, &message).into())
         }
         Decision::Release => Message::Text(text),
         Decision::Rewrite(operation, edit) => {
@@ -68,10 +68,10 @@ impl WsRelay {
         let (decision, _hold) = gate(&self.shared, request.clone()).resolve().await;
         match decision {
             Decision::Discard => Err(()),
-            Decision::Reject(code, message) => self
+            Decision::Reject(message) => self
                 .outbound
                 .send((
-                    Message::Text(rpc::rejection(&parsed, code, &message).into()),
+                    Message::Text(rpc::rejection(&parsed, &message).into()),
                     None,
                 ))
                 .map_err(|_| ()),
