@@ -7,6 +7,7 @@ use std::{
 pub mod commit_recovery;
 pub mod commit_snapshot_ordering;
 pub mod dlp_mixed_settlement;
+pub mod dlp_v2_buffered_lifecycle;
 pub mod dlp_v2_buffered_settlement;
 pub mod dlp_v2_lifecycle;
 pub mod intent_execution_and_accounting;
