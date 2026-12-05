@@ -5,7 +5,7 @@ use delegation_program_interface::{self as dpi, DelegationState};
 use keypair::Keypair;
 use pubkey::Pubkey;
 use redsuite_core::{
-    api::transaction_meta,
+    api::{transaction_logs, transaction_meta},
     programs::{CellHeader, CellId, SettlementMode, REDSHIFT},
     random,
     receipt::CommitReceipt,
@@ -14,6 +14,55 @@ use redsuite_core::{
 use signature::Signature;
 use signer::Signer;
 use wheels::layout::Decodable;
+
+pub(super) async fn print_base_logs(base: &BaseCtx, phase: &str, signatures: &[Signature]) {
+    for signature in signatures {
+        eprintln!("\n{phase} — base transaction {signature}");
+        let logs = base
+            .api()
+            .await_transaction(signature)
+            .await
+            .and_then(|tx| Ok(transaction_logs(transaction_meta(&tx)?).join("\n")));
+        match logs {
+            Ok(logs) if logs.is_empty() => eprintln!("Base RPC returned no program logs."),
+            Ok(logs) => eprintln!("{logs}"),
+            Err(error) => eprintln!("Could not read program logs ({error:#})."),
+        }
+    }
+}
+
+pub(super) async fn print_dlp_cu(
+    base: &BaseCtx,
+    labels: &[&str],
+    signatures: &[Signature],
+) -> Result<()> {
+    let prefix = format!("Program {} consumed ", dpi::id());
+    let mut consumed = Vec::new();
+    for signature in signatures {
+        let transaction = base.api().await_transaction(signature).await?;
+        consumed.extend(
+            transaction_logs(transaction_meta(&transaction)?).iter().filter_map(|log| {
+                log.strip_prefix(&prefix)
+                    .and_then(|rest| rest.split_once(" of "))
+                    .map(|(consumed, _)| consumed.to_owned())
+            }),
+        );
+    }
+
+    if consumed.len() != labels.len() {
+        print_base_logs(base, "Unexpected DLP invocation count", signatures).await;
+    }
+    ensure!(
+        consumed.len() == labels.len(),
+        "expected {} DLP invocations, found {}",
+        labels.len(),
+        consumed.len()
+    );
+    for (label, consumed) in labels.iter().zip(consumed) {
+        eprintln!("{label}: {consumed} CU");
+    }
+    Ok(())
+}
 
 pub(super) struct Fixture {
     pub base: Rc<BaseCtx>,
