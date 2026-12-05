@@ -360,10 +360,12 @@ fn delegate(
 }
 
 fn delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], indices: &[u64]) -> ProgramResult {
-    if indices.is_empty() || accounts.len() != 6 + 3 * indices.len() {
+    if indices.is_empty() || accounts.len() != 8 + 3 * indices.len() {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
-    let [payer, owner, cluster, system, remaining @ ..] = accounts else {
+    let [payer, owner, cluster, system, _protocol_fee_vault, _surplus_vault, remaining @ ..] =
+        accounts
+    else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let (account_triplets, tail) = remaining.split_at(3 * indices.len());
