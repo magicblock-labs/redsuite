@@ -110,8 +110,21 @@ impl Fixture {
         surplus_lamports: u64,
     ) -> Result<Pubkey> {
         let id = CellId::new(self.payer.pubkey(), index);
-        let (create, cell) = REDSHIFT.create(self.payer.pubkey(), id, space);
+        let initial_space = space.min(dpi::StateBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE as u32);
+        let (create, cell) = REDSHIFT.create(self.payer.pubkey(), id, initial_space);
         self.base.submit_and_confirm(&self.payer, &[create]).await?;
+        let mut current_space = initial_space;
+        while current_space < space {
+            current_space = current_space
+                .saturating_add(dpi::StateBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE as u32)
+                .min(space);
+            self.base
+                .submit_and_confirm(
+                    &self.payer,
+                    &[REDSHIFT.resize(self.payer.pubkey(), cell, current_space)],
+                )
+                .await?;
+        }
         if surplus_lamports != 0 {
             self.base
                 .submit_and_confirm(
@@ -126,12 +139,37 @@ impl Fixture {
             .await?
             .context("cell missing before delegation")?
             .lamports;
+        let delegate_buffer =
+            dpi::legacy::pda::delegate_buffer_pda_from_delegated_account_and_owner_program(
+                &cell,
+                &REDSHIFT.id(),
+            );
+        if space as usize > dpi::StateBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE {
+            while self
+                .base
+                .account(&delegate_buffer)
+                .await?
+                .map_or(0, |account| account.data.len())
+                < space as usize
+            {
+                self.base
+                    .submit_and_confirm(
+                        &self.payer,
+                        &[REDSHIFT.prepare_delegate_v2(self.payer.pubkey(), id)],
+                    )
+                    .await?;
+            }
+        }
         self.base
             .submit_and_confirm(
                 &self.payer,
                 &[REDSHIFT.delegate_v2(self.payer.pubkey(), id, self.cluster)],
             )
             .await?;
+        ensure!(
+            self.base.account(&delegate_buffer).await?.is_none(),
+            "temporary delegation buffer was not closed"
+        );
         let account = self
             .base
             .account(&dpi::delegation_state_pda(&cell))

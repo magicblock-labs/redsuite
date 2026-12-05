@@ -149,6 +149,7 @@ impl PrivateErScenario for DlpV2Lifecycle {
                     self.payer.pubkey(),
                     UndelegateArgs {
                         settlement_lamports: opening_lamports,
+                        state_buffer_commit_seq: None,
                     },
                 )?],
             )

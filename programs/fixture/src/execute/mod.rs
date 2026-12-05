@@ -3,7 +3,10 @@ use instruction::Instruction as SolanaInstruction;
 use pubkey::Pubkey;
 use sdk::{
     consts::EXTERNAL_UNDELEGATE_DISCRIMINATOR,
-    cpi::{delegate_account, undelegate_account, DelegateAccounts, DelegateConfig},
+    cpi::{
+        delegate_account, prepare_delegate_buffer, undelegate_account, DelegateAccounts,
+        DelegateConfig, PrepareDelegateBufferAccounts, DELEGATE_BUFFER_GROWTH_STEP,
+    },
     utils::create_pda,
 };
 use solana_program::{
@@ -76,6 +79,7 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
         }
         Instruction::HandleResult => settlement::handle_result(accounts, remaining),
         Instruction::DelegateV2 { indices } => delegate_v2(program_id, accounts, &indices),
+        Instruction::PrepareDelegateV2 { id } => prepare_delegate_v2(program_id, accounts, id),
     }
 }
 
@@ -418,15 +422,22 @@ fn delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], indices: &[u64]) -
         let buffer_prefix = [dpi::legacy::pda::DELEGATE_BUFFER_TAG, cell.key.as_ref()];
         let buffer_bump = [Pubkey::find_program_address(&buffer_prefix, program_id).1];
         let buffer_signer = [buffer_prefix[0], buffer_prefix[1], buffer_bump.as_slice()];
-        create_pda(
-            buffer,
-            program_id,
-            cell.data_len(),
-            &[&buffer_signer],
-            system,
-            payer,
-            false,
-        )?;
+        if buffer.lamports() == 0 {
+            if cell.data_len() > DELEGATE_BUFFER_GROWTH_STEP {
+                return Err(ProgramError::AccountDataTooSmall);
+            }
+            create_pda(
+                buffer,
+                program_id,
+                cell.data_len(),
+                &[&buffer_signer],
+                system,
+                payer,
+                false,
+            )?;
+        } else if buffer.owner != program_id || buffer.data_len() != cell.data_len() {
+            return Err(ProgramError::InvalidAccountData);
+        }
         buffer.try_borrow_mut_data()?.copy_from_slice(&cell.try_borrow_data()?);
         cell.try_borrow_mut_data()?.fill(0);
         cell.assign(system.key);
@@ -462,6 +473,28 @@ fn delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], indices: &[u64]) -
         sdk::utils::close_pda_with_system_transfer(buffer, &[&buffer_signer], payer, system)?;
     }
     Ok(())
+}
+
+fn prepare_delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], id: CellId) -> ProgramResult {
+    let [payer, cell, owner_program, buffer, system_program] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    if owner_program.key != program_id
+        || cell.key != &id.pda(program_id).0
+        || CellHeader::try_decode(&cell.try_borrow_data()?)
+            .map_err(|_| ProgramError::InvalidAccountData)?
+            .id
+            != id
+    {
+        return Err(ProgramError::InvalidSeeds);
+    }
+    prepare_delegate_buffer(PrepareDelegateBufferAccounts {
+        payer,
+        pda: cell,
+        owner_program,
+        buffer,
+        system_program,
+    })
 }
 
 fn resize(program_id: &Pubkey, accounts: &[AccountInfo], space: usize) -> ProgramResult {
@@ -516,19 +549,33 @@ fn return_delegated_account(
     let [cell, delegation_state, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    let [state_bump] = data else {
+    let Some((&state_bump, source_offset)) = data.split_first() else {
         return Err(ProgramError::InvalidInstructionData);
     };
+    if !matches!(source_offset.len(), 0 | 4) {
+        return Err(ProgramError::InvalidInstructionData);
+    }
     if cell.owner != program_id
         || !cell.is_writable
         || !delegation_state.is_signer
         || delegation_state.owner != &dpi::id()
-        || delegation_state.key != &dpi::delegation_state_pda_from_bump(cell.key, *state_bump)
+        || delegation_state.key != &dpi::delegation_state_pda_from_bump(cell.key, state_bump)
     {
         return Err(ProgramError::InvalidAccountData);
     }
 
-    let bytes = delegation_state.try_borrow_data()?;
+    let source = if source_offset.is_empty() {
+        delegation_state
+    } else {
+        accounts.get(2).ok_or(ProgramError::NotEnoughAccountKeys)?
+    };
+    let source_offset = if source_offset.is_empty() {
+        0
+    } else {
+        u32::from_le_bytes(source_offset.try_into().unwrap()) as usize
+    };
+    let source = source.try_borrow_data()?;
+    let bytes = source.get(source_offset..).ok_or(ProgramError::InvalidAccountData)?;
     if cell.data_len() != bytes.len() {
         return Err(ProgramError::InvalidAccountData);
     }

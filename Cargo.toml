@@ -65,7 +65,7 @@ wincode = { version = "0.5", features = ["derive"] }
 sha2 = "0.10"
 # Same dep shape as the validator's test-integration workspace (the proven pair
 # against the vendored base-programs/dlp.so — see MANIFEST.toml).
-sdk = { package = "ephemeral-rollups-sdk", version = "0.16.2", default-features = false, features = ["modular-sdk"] }
+sdk = { package = "ephemeral-rollups-sdk", path = "../ephemeral-rollups-sdk/rust/sdk", default-features = false, features = ["modular-sdk"] }
 
 pubkey = { package = "solana-pubkey", version = "4.2", features = ["serde", "wincode"] }
 hash = { package = "solana-hash", version = "4.3", features = ["serde", "std", "decode", "copy", "atomic", "sanitize"] }

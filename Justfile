@@ -61,6 +61,10 @@ dlp-buffered-lifecycle: base-restart
 dlp-buffered:
     @just _test dlp_v2_buffered_settlement
 
+# Exercise delegation, growth, shrink and undelegation above 10 KiB.
+dlp-large-direct: base-restart
+    @just _test dlp_v2_large_direct_lifecycle
+
 # Commit and undelegate legacy and v2 accounts together on the DLP base.
 dlp-mixed:
     @just _test dlp_mixed_settlement
