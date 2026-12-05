@@ -13,7 +13,7 @@ use redsuite_core::{
 use signature::Signature;
 use signer::Signer;
 
-use super::v2::print_dlp_cu;
+use super::v2::{print_base_logs, print_dlp_cu};
 
 pub struct DlpV2BufferedLifecycle {
     base: Rc<BaseCtx>,
@@ -98,10 +98,11 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
                     REDSHIFT.id(),
                     self.cluster,
                     self.payer.pubkey(),
-                )?],
+                )],
             )
             .await?;
         print_dlp_cu(&self.base, &["Undelegate"], &[undelegate]).await?;
+        print_base_logs(&self.base, "Undelegate", &[undelegate]).await;
 
         let account = self.base.account(&cell).await?.context("undelegated cell missing")?;
         ensure!(account.owner == REDSHIFT.id());
