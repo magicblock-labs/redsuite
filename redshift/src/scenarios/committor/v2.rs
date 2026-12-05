@@ -9,7 +9,7 @@ use redsuite_core::{
     programs::{CellHeader, CellId, SettlementMode, REDSHIFT},
     random,
     receipt::CommitReceipt,
-    BaseCtx, ChainCtx, ErCtx, Result,
+    system, BaseCtx, ChainCtx, ErCtx, Result,
 };
 use signature::Signature;
 use signer::Signer;
@@ -100,9 +100,32 @@ impl Fixture {
     }
 
     pub async fn create_cell(&self, index: u64, space: u32) -> Result<Pubkey> {
+        self.create_cell_with_surplus(index, space, 0).await
+    }
+
+    pub async fn create_cell_with_surplus(
+        &self,
+        index: u64,
+        space: u32,
+        surplus_lamports: u64,
+    ) -> Result<Pubkey> {
         let id = CellId::new(self.payer.pubkey(), index);
         let (create, cell) = REDSHIFT.create(self.payer.pubkey(), id, space);
         self.base.submit_and_confirm(&self.payer, &[create]).await?;
+        if surplus_lamports != 0 {
+            self.base
+                .submit_and_confirm(
+                    &self.payer,
+                    &[system::transfer(&self.payer.pubkey(), &cell, surplus_lamports)],
+                )
+                .await?;
+        }
+        let opening_lamports = self
+            .base
+            .account(&cell)
+            .await?
+            .context("cell missing before delegation")?
+            .lamports;
         self.base
             .submit_and_confirm(
                 &self.payer,
@@ -120,6 +143,8 @@ impl Fixture {
         ensure!(*state.delegated_account() == cell);
         ensure!(*state.delegation_cluster() == self.cluster);
         ensure!(*state.original_owner() == REDSHIFT.id());
+        let delegated_lamports = state.delegated_lamports();
+        ensure!(delegated_lamports == opening_lamports);
         ensure!(state.last_commit_seq() == 0);
         let legacy = self
             .base
@@ -134,6 +159,9 @@ impl Fixture {
         );
         self.er.await_clones(&[cell], space as usize).await?;
         self.er.await_delegated(&cell, "v2 account becomes writable on the ER").await?;
+        let er_account =
+            self.er.account(&cell).await?.context("ER cell missing after delegation")?;
+        ensure!(er_account.lamports == delegated_lamports);
         Ok(cell)
     }
 
