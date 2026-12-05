@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{collections::BTreeMap, rc::Rc};
 
 use anyhow::{ensure, Context};
 use delegation_program_interface::{self as dpi, DelegationState, DlpV2Instruction};
@@ -28,6 +28,7 @@ impl Scenario for DlpV2LargeDirectLifecycle {
 
     async fn run(self) -> Result<()> {
         let fixture = self.0;
+        println!("InitDelegationCluster {}", fixture.cluster);
         let surplus_vault = dpi::surplus_vault_pda(&fixture.cluster);
         let initial_vault_lamports = fixture
             .base
@@ -50,6 +51,7 @@ impl Scenario for DlpV2LargeDirectLifecycle {
         ensure!(initial.owner == REDSHIFT.id());
         ensure!(initial_base.owner == dpi::id());
         ensure!(initial.data == initial_base.data);
+        println!("Delegate {cell} ({} bytes)", initial.data.len());
         let delegated_lamports = initial.lamports;
         verify_committed_state(
             &fixture,
@@ -62,8 +64,15 @@ impl Scenario for DlpV2LargeDirectLifecycle {
         .await?;
 
         let same_size = fixture.write(cell, 1).await?;
-        let same_size_receipt = fixture.settle(1, &[cell], SettlementMode::Commit).await?;
-        fixture.await_base(cell, &same_size, dpi::id()).await?;
+        let (same_size_instructions, same_size_count) = settle_and_report(
+            &fixture,
+            cell,
+            1,
+            SettlementMode::Commit,
+            initial.data.len(),
+            &same_size,
+        )
+        .await?;
         verify_committed_state(
             &fixture,
             cell,
@@ -73,11 +82,18 @@ impl Scenario for DlpV2LargeDirectLifecycle {
             initial_vault_lamports,
         )
         .await?;
-        ensure_buffered_commit(&fixture, &same_size_receipt.base_signatures).await?;
+        ensure_buffered_commit(&same_size_instructions)?;
 
         let grown = resize_and_write(&fixture, cell, GROWN_LEN, 2).await?;
-        let grown_receipt = fixture.settle(2, &[cell], SettlementMode::Commit).await?;
-        fixture.await_base(cell, &grown, dpi::id()).await?;
+        let (grown_instructions, grown_count) = settle_and_report(
+            &fixture,
+            cell,
+            2,
+            SettlementMode::Commit,
+            same_size.len(),
+            &grown,
+        )
+        .await?;
         verify_committed_state(
             &fixture,
             cell,
@@ -87,7 +103,6 @@ impl Scenario for DlpV2LargeDirectLifecycle {
             initial_vault_lamports,
         )
         .await?;
-        let grown_instructions = fixture.dlp_instructions(&grown_receipt.base_signatures).await?;
         ensure!(
             grown_instructions
                 .iter()
@@ -98,8 +113,15 @@ impl Scenario for DlpV2LargeDirectLifecycle {
         );
 
         let shrunk = resize_and_write(&fixture, cell, SHRUNK_LEN, 3).await?;
-        let shrink_receipt = fixture.settle(3, &[cell], SettlementMode::Commit).await?;
-        fixture.await_base(cell, &shrunk, dpi::id()).await?;
+        let (shrink_instructions, shrink_count) = settle_and_report(
+            &fixture,
+            cell,
+            3,
+            SettlementMode::Commit,
+            grown.len(),
+            &shrunk,
+        )
+        .await?;
         verify_committed_state(
             &fixture,
             cell,
@@ -110,17 +132,22 @@ impl Scenario for DlpV2LargeDirectLifecycle {
         )
         .await?;
         ensure!(
-            fixture
-                .dlp_instructions(&shrink_receipt.base_signatures)
-                .await?
+            shrink_instructions
                 .iter()
                 .any(|data| data.starts_with(&DlpV2Instruction::ResizeDelegatedAccount.to_vec())),
             "shrinking did not resize the base account"
         );
 
         let final_state = fixture.write(cell, 4).await?;
-        let undelegate_receipt = fixture.settle(4, &[cell], SettlementMode::Undelegate).await?;
-        fixture.await_base(cell, &final_state, REDSHIFT.id()).await?;
+        let (undelegate_instructions, undelegate_count) = settle_and_report(
+            &fixture,
+            cell,
+            4,
+            SettlementMode::Undelegate,
+            shrunk.len(),
+            &final_state,
+        )
+        .await?;
         let restored =
             fixture.base.account(&cell).await?.context("undelegated large cell missing")?;
         ensure!(restored.data == final_state);
@@ -136,15 +163,9 @@ impl Scenario for DlpV2LargeDirectLifecycle {
                 .lamports
                 == initial_vault_lamports
         );
-        ensure_buffered_commit(&fixture, &undelegate_receipt.base_signatures).await?;
-        ensure!(
-            fixture
-                .base
-                .account(&dpi::state_buffer_pda(&cell, 4, &fixture.er.identity()))
-                .await?
-                .is_none(),
-            "final StateBuffer was not consumed"
-        );
+        ensure_buffered_commit(&undelegate_instructions)?;
+        let total = same_size_count + grown_count + shrink_count + undelegate_count;
+        println!("Settlement total: {total} confirmed DLP instructions");
         Ok(())
     }
 }
@@ -173,8 +194,58 @@ async fn resize_and_write(
                 &[REDSHIFT.batch().resize_bytes(cell, current_len, first).build()],
             )
             .await?;
+        println!("ER resize to {current_len} bytes");
     }
     fixture.write(cell, value).await
+}
+
+async fn settle_and_report(
+    fixture: &Fixture,
+    cell: Pubkey,
+    sequence: u32,
+    mode: SettlementMode,
+    previous_len: usize,
+    data: &[u8],
+) -> Result<(Vec<Vec<u8>>, usize)> {
+    let receipt = fixture.settle(u64::from(sequence), &[cell], mode).await?;
+    let (phase, owner) = match mode {
+        SettlementMode::Commit => ("Commit", dpi::id()),
+        SettlementMode::Undelegate => ("Undelegate", REDSHIFT.id()),
+    };
+    fixture.await_base(cell, data, owner).await?;
+    let receipt_ixs = fixture.dlp_instructions(&receipt.base_signatures).await?;
+
+    // Include buffer uploads and cleanup that the settlement receipt does not list.
+    let buffer = dpi::state_buffer_pda(&cell, sequence, &fixture.er.identity());
+    let api = fixture.base.api();
+    api.await_accounts(&[buffer], "v2 buffer cleanup", |accounts| {
+        ensure!(accounts[0].is_none(), "StateBuffer was not closed");
+        Ok(())
+    })
+    .await?;
+    let mut buffer_signatures = api.get_signatures_for_address(&buffer, 1_000).await?;
+    buffer_signatures.retain(|sig| !receipt.base_signatures.contains(sig));
+    let buffer_ixs = fixture.dlp_instructions(&buffer_signatures).await?;
+
+    let mut counts = BTreeMap::<_, usize>::new();
+    for ix in receipt_ixs.iter().chain(&buffer_ixs) {
+        let name = ix
+            .first()
+            .and_then(|tag| DlpV2Instruction::try_from(*tag).ok())
+            .map_or("Unknown", |ix| ix.name());
+        *counts.entry(name).or_default() += 1;
+    }
+    let size = data.len();
+    let delta = size as isize - previous_len as isize;
+    let total = receipt_ixs.len() + buffer_ixs.len();
+    println!(
+        "{phase} {sequence}: {previous_len} -> {size} bytes ({delta:+} bytes), \
+         {total} confirmed DLP instructions"
+    );
+    for (name, count) in counts {
+        println!("  {name} x {count}");
+    }
+    Ok((receipt_ixs, total))
 }
 
 async fn verify_committed_state(
@@ -212,14 +283,9 @@ async fn verify_committed_state(
     Ok(())
 }
 
-async fn ensure_buffered_commit(
-    fixture: &Fixture,
-    signatures: &[signature::Signature],
-) -> Result<()> {
+fn ensure_buffered_commit(instructions: &[Vec<u8>]) -> Result<()> {
     ensure!(
-        fixture
-            .dlp_instructions(signatures)
-            .await?
+        instructions
             .iter()
             .any(|data| data.starts_with(&DlpV2Instruction::CommitFinalizeFromBuffer.to_vec())),
         "large settlement did not use CommitFinalizeFromBuffer"
