@@ -28,7 +28,7 @@ use redsuite_core::{
     BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
 use sdk::{
-    consts::EPHEMERAL_VAULT_ID,
+    consts::MAGIC_ACCOUNT_VAULT_ID,
     ephemeral_accounts::rent,
     spl::builders::{
         DelegateEphemeralAtaBuilder, DepositSplTokensBuilder, InitializeEphemeralAtaBuilder,
@@ -1559,7 +1559,7 @@ impl EphemeralAccountSecurity {
             self.signers[0].pubkey(),
             self.signers[1].pubkey(),
             target.pubkey(),
-            EPHEMERAL_VAULT_ID,
+            MAGIC_ACCOUNT_VAULT_ID,
             self.signers[2].pubkey(),
             self.victim.pubkey(),
         ];
