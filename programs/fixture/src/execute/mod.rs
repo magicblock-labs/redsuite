@@ -3,15 +3,12 @@ use instruction::Instruction as SolanaInstruction;
 use pubkey::Pubkey;
 use sdk::{
     consts::EXTERNAL_UNDELEGATE_DISCRIMINATOR,
-    cpi::{
-        delegate_account, prepare_delegate_buffer, undelegate_account, DelegateAccounts,
-        DelegateConfig, PrepareDelegateBufferAccounts, DELEGATE_BUFFER_GROWTH_STEP,
-    },
-    utils::create_pda,
+    cpi::{delegate_account, undelegate_account, DelegateAccounts, DelegateConfig},
+    utils::{create_pda, grow_account},
 };
 use solana_program::{
     account_info::AccountInfo,
-    entrypoint::ProgramResult,
+    entrypoint::{ProgramResult, MAX_PERMITTED_DATA_INCREASE},
     msg,
     program::{invoke, invoke_signed},
     program_error::ProgramError,
@@ -423,7 +420,7 @@ fn delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], indices: &[u64]) -
         let buffer_bump = [Pubkey::find_program_address(&buffer_prefix, program_id).1];
         let buffer_signer = [buffer_prefix[0], buffer_prefix[1], buffer_bump.as_slice()];
         if buffer.lamports() == 0 {
-            if cell.data_len() > DELEGATE_BUFFER_GROWTH_STEP {
+            if cell.data_len() > MAX_PERMITTED_DATA_INCREASE {
                 return Err(ProgramError::AccountDataTooSmall);
             }
             create_pda(
@@ -488,13 +485,17 @@ fn prepare_delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], id: CellId
     {
         return Err(ProgramError::InvalidSeeds);
     }
-    prepare_delegate_buffer(PrepareDelegateBufferAccounts {
-        payer,
-        pda: cell,
-        owner_program,
+    let buffer_prefix = [dpi::legacy::pda::DELEGATE_BUFFER_TAG, cell.key.as_ref()];
+    let buffer_bump = [Pubkey::find_program_address(&buffer_prefix, program_id).1];
+    let buffer_seeds = [buffer_prefix[0], buffer_prefix[1], buffer_bump.as_slice()];
+    grow_account(
+        program_id,
         buffer,
+        Some(&buffer_seeds),
+        cell.data_len(),
+        payer,
         system_program,
-    })
+    )
 }
 
 fn resize(program_id: &Pubkey, accounts: &[AccountInfo], space: usize) -> ProgramResult {
