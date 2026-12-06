@@ -1,17 +1,23 @@
 use std::rc::Rc;
 
 use anyhow::{ensure, Context};
-use delegation_program_interface::{self as dpi, CommitFinalizeArgs, CommitPayloadKind};
+use delegation_program_interface::{
+    self as dpi, CommitFinalizeArgs, CommitPayloadKind, UndelegateArgs,
+};
 use keypair::Keypair;
 use pubkey::Pubkey;
 use redsuite_core::{
     programs::{CellHeader, CellId, REDSHIFT},
-    random, BaseCtx, ChainCtx, PrivateErScenario, Result,
+    random, system, BaseCtx, ChainCtx, PrivateErScenario, Result,
 };
 use signature::Signature;
 use signer::Signer;
+use wheels::layout::Decodable;
 
 use super::v2::print_dlp_cu;
+
+const SURPLUS_LAMPORTS: u64 = 1_000_000;
+const DIRECT_BASE_TOP_UP: u64 = 10_000;
 
 pub struct DlpV2Lifecycle {
     base: Rc<BaseCtx>,
@@ -52,6 +58,25 @@ impl PrivateErScenario for DlpV2Lifecycle {
         let id = CellId::new(self.payer.pubkey(), 0);
         let (create, cell) = REDSHIFT.create(self.payer.pubkey(), id, CellHeader::SIZE as u32);
         self.base.submit_and_confirm(&self.payer, &[create]).await?;
+        self.base
+            .submit_and_confirm(
+                &self.payer,
+                &[system::transfer(&self.payer.pubkey(), &cell, SURPLUS_LAMPORTS)],
+            )
+            .await?;
+        let opening_lamports = self
+            .base
+            .account(&cell)
+            .await?
+            .context("cell missing before delegation")?
+            .lamports;
+        let surplus_vault = dpi::surplus_vault_pda(&self.cluster);
+        let vault_lamports = self
+            .base
+            .account(&surplus_vault)
+            .await?
+            .context("cluster surplus vault missing")?
+            .lamports;
         let delegate = self
             .base
             .submit_and_confirm(
@@ -61,11 +86,55 @@ impl PrivateErScenario for DlpV2Lifecycle {
             .await?;
         print_dlp_cu(&self.base, &["Delegate"], &[delegate]).await?;
 
+        let delegated = self.base.account(&cell).await?.context("delegated cell missing")?;
+        let state = self
+            .base
+            .account(&dpi::delegation_state_pda(&cell))
+            .await?
+            .context("delegation state missing")?;
+        let state = dpi::DelegationState::decode(&state.data)?;
+        ensure!(state.delegated_lamports() == opening_lamports);
+        ensure!(state.rent_reserve_lamports() == delegated.lamports);
+        ensure!(
+            self.base
+                .account(&surplus_vault)
+                .await?
+                .context("cluster surplus vault missing")?
+                .lamports
+                == vault_lamports + opening_lamports - delegated.lamports
+        );
+
+        self.base
+            .submit_and_confirm(
+                &self.payer,
+                &[system::transfer(&self.payer.pubkey(), &cell, DIRECT_BASE_TOP_UP)],
+            )
+            .await?;
+        let base_lamports = delegated.lamports + DIRECT_BASE_TOP_UP;
+        let validator_lamports = self
+            .base
+            .account(&self.validator.pubkey())
+            .await?
+            .context("validator missing")?
+            .lamports;
+
         let commit = self.commit(cell, 1, false).await?;
         print_dlp_cu(&self.base, &["CommitFinalize"], &[commit]).await?;
+        ensure!(
+            self.base.account(&cell).await?.context("delegated cell missing")?.lamports
+                == base_lamports
+        );
 
         let commit = self.commit(cell, 2, true).await?;
         print_dlp_cu(&self.base, &["CommitFinalize (undelegation)"], &[commit]).await?;
+        ensure!(
+            self.base
+                .account(&self.validator.pubkey())
+                .await?
+                .context("validator missing")?
+                .lamports
+                == validator_lamports
+        );
 
         let undelegate = self
             .base
@@ -78,13 +147,25 @@ impl PrivateErScenario for DlpV2Lifecycle {
                     REDSHIFT.id(),
                     self.cluster,
                     self.payer.pubkey(),
-                )],
+                    UndelegateArgs {
+                        settlement_lamports: opening_lamports,
+                    },
+                )?],
             )
             .await?;
         print_dlp_cu(&self.base, &["Undelegate"], &[undelegate]).await?;
 
         let account = self.base.account(&cell).await?.context("undelegated cell missing")?;
         ensure!(account.owner == REDSHIFT.id());
+        ensure!(account.lamports == opening_lamports + DIRECT_BASE_TOP_UP);
+        ensure!(
+            self.base
+                .account(&surplus_vault)
+                .await?
+                .context("cluster surplus vault missing")?
+                .lamports
+                == vault_lamports
+        );
         ensure!(self.base.account(&dpi::delegation_state_pda(&cell)).await?.is_none());
         Ok(())
     }
@@ -108,7 +189,6 @@ impl DlpV2Lifecycle {
                     cell,
                     CommitFinalizeArgs {
                         commit_seq,
-                        lamports: account.lamports,
                         allow_undelegation,
                         payload_kind: CommitPayloadKind::FullData.value(),
                         payload: account.data,
