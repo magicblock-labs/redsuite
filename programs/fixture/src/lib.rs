@@ -50,6 +50,9 @@ pub enum Instruction {
     DelegateV2 {
         indices: Vec<u64>,
     },
+    PrepareDelegateV2 {
+        id: CellId,
+    },
 }
 
 impl Instruction {

@@ -123,6 +123,12 @@ pub fn catalog() -> Vec<ScenarioEntry> {
         .named("dlp_v2_buffered_settlement")
         .explicit_only(),
         scenario!(
+            committor::dlp_v2_large_direct_lifecycle::DlpV2LargeDirectLifecycle,
+            shared(&DEFAULT, &[Fixture::RedshiftProgram], ())
+        )
+        .named("dlp_v2_large_direct_lifecycle")
+        .explicit_only(),
+        scenario!(
             committor::dlp_mixed_settlement::DlpMixedSettlement,
             shared(&DEFAULT, &[Fixture::RedshiftProgram], ())
         )
