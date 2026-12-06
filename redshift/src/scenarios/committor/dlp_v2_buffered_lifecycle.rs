@@ -166,6 +166,7 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
                     REDSHIFT.id(),
                     self.cluster,
                     self.payer.pubkey(),
+                    None,
                     UndelegateArgs {
                         settlement_lamports: opening_lamports,
                         state_buffer_commit_seq: None,
