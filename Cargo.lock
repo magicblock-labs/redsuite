@@ -2592,7 +2592,7 @@ dependencies = [
  "solana-system-interface 2.0.0",
  "static_assertions",
  "strum",
- "thiserror 2.0.21",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -2623,13 +2623,12 @@ dependencies = [
  "solana-system-interface 3.2.0",
  "static_assertions",
  "strum",
- "thiserror 2.0.21",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "magicblock-delegation-program-interface"
 version = "0.1.0"
-source = "git+https://github.com/magicblock-labs/delegation-program?branch=dlp-v2#7f3017e0c1384cbcf2b9b7ea6592333f0d9fb0f7"
 dependencies = [
  "bincode",
  "borsh 1.8.1",
@@ -2649,7 +2648,7 @@ dependencies = [
  "solana-system-interface 3.2.0",
  "static_assertions",
  "strum",
- "thiserror 2.0.21",
+ "thiserror 1.0.69",
  "wheels",
 ]
 
@@ -3637,6 +3636,7 @@ dependencies = [
  "solana-instruction-error",
  "solana-keypair",
  "solana-loader-v3-interface 6.1.1",
+ "solana-message 4.4.1",
  "solana-pubkey 4.2.0",
  "solana-rent 4.3.0",
  "solana-sdk-ids 3.1.0",
@@ -6775,7 +6775,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

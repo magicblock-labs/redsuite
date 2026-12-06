@@ -105,6 +105,12 @@ pub fn catalog() -> Vec<ScenarioEntry> {
         .named("dlp_v2_lifecycle")
         .explicit_only(),
         scenario!(
+            committor::dlp_v2_batch_delegate::DlpV2BatchDelegate,
+            fresh(&[Fixture::RedshiftProgram], ())
+        )
+        .named("dlp_v2_batch_delegate")
+        .explicit_only(),
+        scenario!(
             committor::dlp_v2_buffered_lifecycle::DlpV2BufferedLifecycle,
             fresh(&[Fixture::RedshiftProgram], ())
         )

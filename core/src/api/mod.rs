@@ -267,7 +267,9 @@ impl Api {
         self.call_value(RpcRequest::SimulateTransaction, &(encoded, config)).await
     }
 
-    fn send_params(tx: &Transaction) -> Result<(String, RpcSendTransactionConfig)> {
+    fn send_params<T: wincode::Serialize<Src = T>>(
+        tx: &T,
+    ) -> Result<(String, RpcSendTransactionConfig)> {
         let config = RpcSendTransactionConfig {
             encoding: Some(UiTransactionEncoding::Base64),
             skip_preflight: true,
@@ -318,6 +320,17 @@ impl Api {
     pub async fn try_send_transaction(
         &self,
         tx: &Transaction,
+    ) -> Result<result::Result<Signature, RpcError>> {
+        let params = Self::send_params(tx)?;
+        match self.try_call::<String>(RpcRequest::SendTransaction, &params).await? {
+            Ok(sig) => Ok(Ok(sig.parse()?)),
+            Err(error) => Ok(Err(error)),
+        }
+    }
+
+    pub async fn try_send_versioned_transaction(
+        &self,
+        tx: &VersionedTransaction,
     ) -> Result<result::Result<Signature, RpcError>> {
         let params = Self::send_params(tx)?;
         match self.try_call::<String>(RpcRequest::SendTransaction, &params).await? {
