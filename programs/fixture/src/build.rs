@@ -90,6 +90,23 @@ impl Program {
         self.delegate_v2_many(payer, &[id], cluster)
     }
 
+    pub fn prepare_delegate_v2(self, payer: Pubkey, id: CellId) -> SolanaInstruction {
+        let cell = self.pda(id).0;
+        let buffer = dpi::legacy::pda::delegate_buffer_pda_from_delegated_account_and_owner_program(
+            &cell, &self.id,
+        );
+        self.encode(
+            Instruction::PrepareDelegateV2 { id },
+            vec![
+                AccountMeta::new(payer, true),
+                AccountMeta::new_readonly(cell, false),
+                AccountMeta::new_readonly(self.id, false),
+                AccountMeta::new(buffer, false),
+                AccountMeta::new_readonly(system_program::ID, false),
+            ],
+        )
+    }
+
     pub fn delegate_v2_many(
         self,
         payer: Pubkey,
