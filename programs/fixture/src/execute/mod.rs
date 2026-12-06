@@ -393,18 +393,15 @@ fn delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], indices: &[u64]) -
         .zip(&bumps)
         .map(|((id, index), bump)| [CellId::SEED, id.authority.as_ref(), index, bump])
         .collect();
-    let mut entries = Vec::with_capacity(ids.len());
+    let mut delegated_accounts = Vec::with_capacity(ids.len());
 
-    for (((id, account_triplet), index), cell_signer) in ids
-        .iter()
-        .zip(account_triplets.chunks_exact(3))
-        .zip(&index_bytes)
-        .zip(&cell_signers)
+    for ((id, account_triplet), cell_signer) in
+        ids.iter().zip(account_triplets.chunks_exact(3)).zip(&cell_signers)
     {
         let [cell, buffer, _state] = account_triplet else {
             return Err(ProgramError::NotEnoughAccountKeys);
         };
-        let (address, bump) = id.pda(program_id);
+        let address = id.pda(program_id).0;
         if cell.key != &address || cell.owner != program_id {
             return Err(ProgramError::InvalidSeeds);
         }
@@ -444,19 +441,16 @@ fn delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], indices: &[u64]) -
             &[cell_signer],
         )?;
 
-        entries.push(dpi::instruction_builder::DelegateEntry::new(
-            *cell.key,
-            bump,
-            [CellId::SEED, id.authority.as_ref(), index]
-                .into_iter()
-                .map(|seed| dpi::DelegationSeed { value: seed.to_vec() })
-                .collect(),
-        ));
+        delegated_accounts.push(*cell.key);
     }
 
-    let instruction =
-        dpi::instruction_builder::delegate_many(*payer.key, *program_id, *cluster.key, entries)
-            .map_err(|_| ProgramError::InvalidInstructionData)?;
+    let instruction = dpi::instruction_builder::delegate_many(
+        *payer.key,
+        *program_id,
+        *cluster.key,
+        delegated_accounts,
+    )
+    .map_err(|_| ProgramError::InvalidInstructionData)?;
     let signers: Vec<&[&[u8]]> = cell_signers.iter().map(|seeds| seeds.as_slice()).collect();
     invoke_signed(&instruction, accounts, &signers)?;
 
