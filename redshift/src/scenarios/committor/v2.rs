@@ -79,7 +79,7 @@ impl Fixture {
         base.submit_and_confirm_with(
             &payer,
             &[&cluster],
-            &[dpi::instruction_builder::init_delegation_cluster(
+            &[dpi::instruction::init_delegation_cluster(
                 payer.pubkey(),
                 cluster.pubkey(),
                 dpi::InitDelegationClusterArgs {

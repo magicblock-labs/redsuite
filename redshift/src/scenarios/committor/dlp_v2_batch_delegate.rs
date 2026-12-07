@@ -40,7 +40,7 @@ impl PrivateErScenario for DlpV2BatchDelegate {
         base.submit_and_confirm_with(
             &payer,
             &[&cluster_id],
-            &[dpi::instruction_builder::init_delegation_cluster(
+            &[dpi::instruction::init_delegation_cluster(
                 payer.pubkey(),
                 cluster_id.pubkey(),
                 dpi::InitDelegationClusterArgs {

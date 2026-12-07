@@ -444,13 +444,9 @@ fn delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], indices: &[u64]) -
         delegated_accounts.push(*cell.key);
     }
 
-    let instruction = dpi::instruction_builder::delegate_many(
-        *payer.key,
-        *program_id,
-        *cluster.key,
-        delegated_accounts,
-    )
-    .map_err(|_| ProgramError::InvalidInstructionData)?;
+    let instruction =
+        dpi::instruction::delegate_many(*payer.key, *program_id, *cluster.key, delegated_accounts)
+            .map_err(|_| ProgramError::InvalidInstructionData)?;
     let signers: Vec<&[&[u8]]> = cell_signers.iter().map(|seeds| seeds.as_slice()).collect();
     invoke_signed(&instruction, accounts, &signers)?;
 

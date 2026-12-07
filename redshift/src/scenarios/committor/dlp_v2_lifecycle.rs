@@ -35,7 +35,7 @@ impl PrivateErScenario for DlpV2Lifecycle {
         base.submit_and_confirm_with(
             &payer,
             &[&cluster_id],
-            &[dpi::instruction_builder::init_delegation_cluster(
+            &[dpi::instruction::init_delegation_cluster(
                 payer.pubkey(),
                 cluster_id.pubkey(),
                 dpi::InitDelegationClusterArgs {
@@ -141,7 +141,7 @@ impl PrivateErScenario for DlpV2Lifecycle {
             .submit_and_confirm_with(
                 &self.payer,
                 &[&self.validator],
-                &[dpi::instruction_builder::undelegate(
+                &[dpi::instruction::undelegate(
                     self.validator.pubkey(),
                     cell,
                     REDSHIFT.id(),
@@ -185,7 +185,7 @@ impl DlpV2Lifecycle {
             .submit_and_confirm_with(
                 &self.payer,
                 &[&self.validator],
-                &[dpi::instruction_builder::commit_finalize(
+                &[dpi::instruction::commit_finalize(
                     self.validator.pubkey(),
                     self.cluster,
                     cell,

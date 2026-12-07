@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, rc::Rc};
 
 use anyhow::{ensure, Context};
-use delegation_program_interface::{self as dpi, DelegationState, DlpV2Instruction};
+use delegation_program_interface::{self as dpi, DelegationState};
 use pubkey::Pubkey;
 use redsuite_core::{
     programs::{SettlementMode, REDSHIFT},
@@ -106,7 +106,7 @@ impl Scenario for DlpV2LargeDirectLifecycle {
         ensure!(
             grown_instructions
                 .iter()
-                .filter(|data| data.starts_with(&DlpV2Instruction::ResizeDelegatedAccount.to_vec()))
+                .filter(|data| data.starts_with(&dpi::Instruction::ResizeDelegatedAccount.to_vec()))
                 .count()
                 >= 2,
             "growth larger than 10 KiB did not use multiple resize steps"
@@ -134,7 +134,7 @@ impl Scenario for DlpV2LargeDirectLifecycle {
         ensure!(
             shrink_instructions
                 .iter()
-                .any(|data| data.starts_with(&DlpV2Instruction::ResizeDelegatedAccount.to_vec())),
+                .any(|data| data.starts_with(&dpi::Instruction::ResizeDelegatedAccount.to_vec())),
             "shrinking did not resize the base account"
         );
 
@@ -231,7 +231,7 @@ async fn settle_and_report(
     for ix in receipt_ixs.iter().chain(&buffer_ixs) {
         let name = ix
             .first()
-            .and_then(|tag| DlpV2Instruction::try_from(*tag).ok())
+            .and_then(|tag| dpi::Instruction::try_from(*tag).ok())
             .map_or("Unknown", |ix| ix.name());
         *counts.entry(name).or_default() += 1;
     }
@@ -287,7 +287,7 @@ fn ensure_buffered_commit(instructions: &[Vec<u8>]) -> Result<()> {
     ensure!(
         instructions
             .iter()
-            .any(|data| data.starts_with(&DlpV2Instruction::CommitFinalizeFromBuffer.to_vec())),
+            .any(|data| data.starts_with(&dpi::Instruction::CommitFinalizeFromBuffer.to_vec())),
         "large settlement did not use CommitFinalizeFromBuffer"
     );
     Ok(())
