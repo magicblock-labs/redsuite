@@ -10,16 +10,21 @@ The initial pins reuse assets already published with RedSuite 3.4.0.
 
 ## Release a runner
 
-Pushing a version tag (`N.N.N`) runs the [runner workflow](../.github/workflows/bundles.yml).
-It builds only the macOS Apple Silicon and Linux x86-64 runners and attaches
-`redsuite-runner-VERSION-PLATFORM.tar.gz` and checksum sidecars to the tag's
-GitHub Release, creating a draft if needed. Each archive includes the CLI,
-component pins, license, and source revision. Reruns replace matching assets.
+After the workspace version bump lands on `main`, dispatch the
+[runner workflow](../.github/workflows/bundles.yml) once, with the version and
+exact main revision:
 
-To warm the release cache, run `gh workflow run bundles.yml --ref main` before
-tagging. Wait for the workflow to pass, then tag the commit it built. The tag
-run can reuse those exact archives without running Cargo. The manual run
-uploads Actions artifacts but does not change the GitHub Release.
+```bash
+gh workflow run bundles.yml --ref main -f version="$version" -f revision="$revision"
+```
+
+Pass `notes` for custom release notes, or omit it to generate them on GitHub.
+The workflow reuses available caches and builds only what's missing. It verifies
+both platform archives, tags the built commit, and publishes the stable release
+after GitHub has all four files: macOS Apple Silicon and Linux x86-64 runner
+archives and their checksum sidecars. No separate warm-up or publish run is
+needed. Rerun a failed workflow to finish its draft; an already published release
+is verified, not overwritten.
 
 ## Update shared components
 
@@ -32,9 +37,7 @@ Build new components only when explicitly changing them:
   [fixture workflow](../.github/workflows/fixtures.yml) builds shared SBF programs
   for a `fixtures-VERSION` tag. Its runtime must already be published.
 
-Both workflows support the same cache warm-up: dispatch the relevant workflow
-on `main` before tagging. A tag run can reuse those archives if the component's
-build inputs are unchanged. Tag runs attach archives to a draft without
+Both workflows reuse available caches and attach archives to a draft without
 replacing existing assets. Publish the component release before
 selecting it in `runtime.release` or `fixtures.release` for the next runner
 release. Never overwrite an existing component version.

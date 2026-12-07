@@ -1,9 +1,22 @@
 name: Native runners
 
 on:
-  push:
-    tags: ['[0-9]*.[0-9]*.[0-9]*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: Workspace version to release (N.N.N)
+        required: true
+        type: string
+      revision:
+        description: Exact commit to release from the default branch
+        required: true
+        type: string
+      notes:
+        description: Release notes (generated if omitted)
+        type: string
+
+concurrency:
+  group: runner-release-${{ inputs.version }}
 
 jobs:
   runner:
@@ -12,3 +25,6 @@ jobs:
     uses: ./.github/workflows/package-release.yml
     with:
       component: runner
+      runner_version: ${{ inputs.version }}
+      runner_revision: ${{ inputs.revision }}
+      release_notes: ${{ inputs.notes }}
