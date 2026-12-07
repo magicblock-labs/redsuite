@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use anyhow::{ensure, Context};
-use delegation_program_interface::{self as dpi, DelegationState, DlpV2Instruction};
+use delegation_program_interface::{self as dpi, DelegationState};
 use redsuite_core::{
     programs::{SettlementMode, REDSHIFT},
     BaseCtx, ChainCtx, ErCtx, Result, Scenario,
@@ -66,7 +66,7 @@ impl Scenario for DlpV2BufferedSettlement {
                 instructions
                     .iter()
                     .any(|data| data
-                        .starts_with(&DlpV2Instruction::CommitFinalizeFromBuffer.to_vec())),
+                        .starts_with(&dpi::Instruction::CommitFinalizeFromBuffer.to_vec())),
                 "settlement did not use a v2 StateBuffer"
             );
 
@@ -108,7 +108,7 @@ impl Scenario for DlpV2BufferedSettlement {
             let signatures = fixture.base.api().get_signatures_for_address(&buffer, 64).await?;
             let instructions = fixture.dlp_instructions(&signatures).await?;
             for instruction in
-                [DlpV2Instruction::WriteStateBuffer, DlpV2Instruction::CloseStateBuffer]
+                [dpi::Instruction::WriteStateBuffer, dpi::Instruction::CloseStateBuffer]
             {
                 ensure!(
                     instructions.iter().any(|data| data.starts_with(&instruction.to_vec())),

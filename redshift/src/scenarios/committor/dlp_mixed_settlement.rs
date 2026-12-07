@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use anyhow::ensure;
-use delegation_program_interface::{self as dpi, DlpV2Instruction};
+use delegation_program_interface::{self as dpi};
 use redsuite_core::{
     programs::{CellHeader, SettlementMode, REDSHIFT},
     BaseCtx, ChainCtx, ErCtx, Result, Scenario,
@@ -40,7 +40,7 @@ impl Scenario for DlpMixedSettlement {
             let instructions = fixture.dlp_instructions(&receipt.base_signatures).await?;
             for discriminator in [
                 dpi::legacy::discriminator::DlpDiscriminator::CommitFinalize.to_vec(),
-                DlpV2Instruction::CommitFinalize.to_vec(),
+                dpi::Instruction::CommitFinalize.to_vec(),
             ] {
                 ensure!(
                     instructions.iter().any(|data| data.starts_with(&discriminator)),
@@ -61,7 +61,7 @@ impl Scenario for DlpMixedSettlement {
                 ensure!(
                     instructions
                         .iter()
-                        .any(|data| data.starts_with(&DlpV2Instruction::Undelegate.to_vec())),
+                        .any(|data| data.starts_with(&dpi::Instruction::Undelegate.to_vec())),
                     "missing v2 undelegation"
                 );
                 ensure!(fixture.base.account(&dpi::delegation_state_pda(&v2)).await?.is_none());

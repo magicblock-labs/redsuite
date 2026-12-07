@@ -40,7 +40,7 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
         base.submit_and_confirm_with(
             &payer,
             &[&cluster_id],
-            &[dpi::instruction_builder::init_delegation_cluster(
+            &[dpi::instruction::init_delegation_cluster(
                 payer.pubkey(),
                 cluster_id.pubkey(),
                 dpi::InitDelegationClusterArgs {
@@ -160,7 +160,7 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
             .submit_and_confirm_with(
                 &self.payer,
                 &[&self.validator],
-                &[dpi::instruction_builder::undelegate(
+                &[dpi::instruction::undelegate(
                     self.validator.pubkey(),
                     cell,
                     REDSHIFT.id(),
@@ -207,7 +207,7 @@ impl DlpV2BufferedLifecycle {
             .submit_and_confirm_with(
                 &self.payer,
                 &[&self.validator],
-                &[dpi::instruction_builder::write_state_buffer(
+                &[dpi::instruction::write_state_buffer(
                     self.payer.pubkey(),
                     self.validator.pubkey(),
                     cell,
@@ -225,7 +225,7 @@ impl DlpV2BufferedLifecycle {
             .submit_and_confirm_with(
                 &self.payer,
                 &[&self.validator],
-                &[dpi::instruction_builder::commit_finalize_from_buffer(
+                &[dpi::instruction::commit_finalize_from_buffer(
                     self.validator.pubkey(),
                     self.cluster,
                     cell,
@@ -242,7 +242,7 @@ impl DlpV2BufferedLifecycle {
             .submit_and_confirm_with(
                 &self.payer,
                 &[&self.validator],
-                &[dpi::instruction_builder::close_state_buffer(
+                &[dpi::instruction::close_state_buffer(
                     self.validator.pubkey(),
                     cell,
                     commit_seq,
