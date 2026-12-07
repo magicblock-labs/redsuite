@@ -96,10 +96,11 @@ impl WsRelay {
         let (mut request, unsubscribe) = rpc::id(parsed)
             .and_then(|id| self.pending.remove(&id))
             .unwrap_or_else(|| (rpc::request(Transport::Ws, &Value::new()), None));
-        if request.method.ends_with("Subscribe") {
-            if let Some(id) = parsed["result"].as_u64() {
-                self.subscriptions.insert(id, request.clone());
-            }
+        if let Some(id) =
+            parsed["result"].as_u64().filter(|_| request.method.ends_with("Subscribe"))
+        {
+            self.subscriptions.insert(id, request.clone());
+            request.subscription_ack = true;
         }
         if parsed["result"].as_bool() == Some(true) {
             if let Some(id) = unsubscribe {

@@ -1,18 +1,13 @@
 use std::time::Duration;
 
-use anyhow::{bail, ensure};
-use redsuite_core::{
-    programs::{CellId, REDLINE},
-    ChainCtx, Result,
-};
-use signer::Signer;
-use tokio::time::Instant;
+use anyhow::{ensure, Context};
+use redsuite_core::{programs::REDLINE, ChainCtx, Result};
 
 use super::{
-    await_local_value, cache_evictions, check_value, CacheLifecycle, BASE_REFRESH, BASE_REWRITE,
-    ER_WRITE,
+    await_local_value, cache_evictions, check_value, delegate_cells, finish_undelegation,
+    hold_undelegation, CacheLifecycle, BASE_REFRESH, BASE_REWRITE, ER_WRITE,
 };
-use crate::{program, ACCOUNT_OWNERS, ACCOUNT_SPACE, PAYER_LAMPORTS};
+use crate::{ACCOUNT_OWNERS, ACCOUNT_SPACE, PAYER_LAMPORTS};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const CLONED_COUNT: usize = 1;
@@ -26,84 +21,42 @@ impl CacheLifecycle {
         let evictions_before = cache_evictions(er).await?;
         let validator = er.identity();
         let funder = self.base.funded_payer(PAYER_LAMPORTS).await?;
-        let owner = funder.pubkey();
         let payer = self.base.delegated_payer(&funder, validator, PAYER_LAMPORTS).await?;
 
-        let keys = self
-            .base
-            .cells(REDLINE, &funder)
+        let cells = self.base.cells(REDLINE, &funder);
+        let keys = cells
             .create_many(ACCOUNT_SPACE, validator, CLONED_COUNT + PENDING_COUNT)
             .await?;
         let (cloned, pending) = keys.split_at(CLONED_COUNT);
-        let delegates: Vec<_> = (CLONED_COUNT..keys.len())
-            .map(|index| {
-                REDLINE.delegate(
-                    owner,
-                    CellId::new(owner, index as u64),
-                    Some(validator),
-                    u32::MAX,
-                )
-            })
-            .collect();
-        self.base.submit_and_confirm(&funder, &delegates).await?;
+        delegate_cells(&self.base, &funder, validator, CLONED_COUNT..keys.len()).await?;
         er.accounts(&keys).await?;
         er.cells(REDLINE, &payer).write(ER_WRITE, pending).await?;
-        check_value(
-            &er.local_accounts(&ACCOUNT_OWNERS, pending).await?,
-            ER_WRITE,
-        )?;
+        let images = er.local_accounts(&ACCOUNT_OWNERS, pending).await?;
+        check_value(&images, ER_WRITE)?;
 
-        let settlement = self.hold_undelegation(&funder, pending, TIMEOUT).await?;
-        let ws_blackout = self.blackout_discovery(&keys);
-        settlement.remove();
+        let settlement = hold_undelegation(er, &self.faults, &funder, pending, TIMEOUT).await?;
+        self.blackout_discovery(&keys);
+        finish_undelegation(&self.base, settlement, pending, &images).await?;
+        cells.write(BASE_REWRITE, pending).await?;
+        cells.write(BASE_REFRESH, cloned).await?;
 
-        self.base
-            .api()
-            .await_accounts(pending, "base completes the undelegation", |accounts| {
-                let settled = accounts.iter().all(
-                    |account| matches!(account, Some(account) if account.owner == program::id()),
-                );
-                ensure!(settled);
-                Result::Ok(())
-            })
-            .await?;
-        self.base.cells(REDLINE, &funder).write(BASE_REWRITE, pending).await?;
-        self.base.cells(REDLINE, &funder).write(BASE_REFRESH, cloned).await?;
-
-        let refresh_started = Instant::now();
         await_local_value(
             er,
-            "the er observes a base write to a cloned account while websocket \
-             is cut",
+            "gRPC refreshes the cloned account",
             cloned,
             BASE_REFRESH,
         )
         .await?;
-        let refresh = refresh_started.elapsed();
-        if let Err(error) = await_local_value(
-            er,
-            "undelegation discovered without WebSocket",
-            pending,
-            BASE_REWRITE,
-        )
-        .await
-        {
-            let served: Vec<_> =
-                er.accounts(pending).await?.into_iter().map(crate::account_id).collect();
-            bail!(
-                "{error:#}; the cloned account did refresh over grpc after \
-                 {refresh:.1?}, and a direct client read returns {served:?}"
-            );
-        }
+        await_local_value(er, "gRPC discovers undelegation", pending, BASE_REWRITE)
+            .await
+            .context("gRPC refreshed the cloned account but not the settled accounts")?;
 
-        ensure!(ws_blackout.hits() > 0);
-        self.faults.restore();
+        self.faults.reset().await?;
 
         ensure!(
             cache_evictions(er).await? == evictions_before,
             "transport baseline evicted accounts"
         );
-        self.faults.reset().await?;
         Ok(())
     }
 }

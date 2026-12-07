@@ -14,7 +14,7 @@ use std::{
     cell::{Cell, RefCell},
     mem,
     rc::{Rc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::TcpListener,
@@ -43,6 +43,7 @@ pub struct Operation {
     pub method: String,
     pub signatures: Vec<String>,
     pub accounts: Vec<String>,
+    subscription_ack: bool,
 }
 
 impl Operation {
@@ -62,6 +63,7 @@ pub struct Selector {
     methods: Vec<String>,
     signature: Option<String>,
     account: Option<String>,
+    subscription_ack: bool,
 }
 
 impl Selector {
@@ -101,6 +103,12 @@ impl Selector {
         self
     }
 
+    /// Matches successful WebSocket subscribe replies, not JSON-RPC errors.
+    pub fn subscription_ack(mut self) -> Self {
+        self.subscription_ack = true;
+        self
+    }
+
     pub fn signature(mut self, signature: &Signature) -> Self {
         self.signature = Some(signature.to_string());
         self
@@ -113,6 +121,7 @@ impl Selector {
 
     fn matches(&self, operation: &Operation) -> bool {
         self.transport.is_none_or(|transport| transport == operation.transport)
+            && (!self.subscription_ack || operation.subscription_ack)
             && (self.stages.is_empty() || self.stages.contains(&operation.stage))
             && (self.methods.is_empty() || self.methods.contains(&operation.method))
             && self
@@ -140,18 +149,21 @@ struct Interception {
 #[derive(Default)]
 struct Hits {
     count: Cell<usize>,
+    last: Cell<Option<Instant>>,
     changed: Notify,
 }
 
 impl Hits {
     fn record(&self) {
         self.count.set(self.count.get() + 1);
+        self.last.set(Some(Instant::now()));
         self.changed.notify_waiters();
     }
 }
 
 enum Effect {
     Observe,
+    Discard,
     Reject(String),
     Rewrite(Rewrite),
     Stall(watch::Sender<()>),
@@ -246,6 +258,7 @@ fn gate(shared: &Shared, operation: Operation) -> Gate {
             rule.hits.record();
             match &rule.effect {
                 Effect::Observe => unreachable!("observers never decide"),
+                Effect::Discard => return Gate::Decided(Decision::Discard),
                 Effect::Reject(message) => return Gate::Decided(Decision::Reject(message.clone())),
                 Effect::Rewrite(rewrite) => {
                     return Gate::Decided(Decision::Rewrite(operation, rewrite.clone()));
@@ -337,6 +350,10 @@ impl RuleHandle {
         self.hits.count.get()
     }
 
+    pub fn last_hit(&self) -> Option<Instant> {
+        self.hits.last.get()
+    }
+
     pub async fn wait_hit(&self, timeout: Duration) -> Result<()> {
         wait::on_change(&self.hits.changed, timeout, "fault hit", || {
             Ok((self.hits() > 0).then_some(()))
@@ -373,6 +390,13 @@ impl Faults {
 
     pub fn observe(&self, selector: Selector) -> RuleHandle {
         self.rule(selector, Effect::Observe)
+    }
+
+    /// Drops matching WebSocket notifications without affecting requests or replies.
+    pub fn discard_notifications(&self, mut selector: Selector) -> RuleHandle {
+        selector.transport = Some(Transport::Ws);
+        selector.stages = vec![Stage::Notification];
+        self.rule(selector, Effect::Discard)
     }
 
     pub fn reject(&self, selector: Selector, message: &str) -> RuleHandle {
