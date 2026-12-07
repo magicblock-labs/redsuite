@@ -3,7 +3,6 @@ name: Native runtimes
 on:
   push:
     tags: ['runtime-*']
-  workflow_dispatch:
 
 jobs:
   runtime:

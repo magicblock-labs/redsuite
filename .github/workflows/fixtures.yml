@@ -3,7 +3,6 @@ name: Shared fixtures
 on:
   push:
     tags: ['fixtures-*']
-  workflow_dispatch:
 
 jobs:
   fixtures:

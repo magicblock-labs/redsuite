@@ -145,12 +145,11 @@ runs:
             ;;
         esac
 
-    # Later release tags cannot read each other's rolling build outputs.
-    - name: Save component build outputs for future releases
+    # Runner releases run on the default branch, so later releases can reuse this build.
+    - name: Save runner build outputs for future releases
       if: >-
-        github.event_name == 'workflow_dispatch' &&
-        github.ref_name == github.event.repository.default_branch &&
-        steps.build.outputs.cache-primary-key != '' &&
+        inputs.component == 'runner' &&
+        steps.archives.outputs.cache-hit != 'true' &&
         steps.build.outputs.cache-hit != 'true'
       uses: actions/cache/save@v6
       with:

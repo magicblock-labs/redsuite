@@ -7,6 +7,15 @@ on:
         description: RedSuite component (runner, runtime, or fixtures)
         required: true
         type: string
+      runner_version:
+        description: Stable version for a runner release from a branch
+        type: string
+      runner_revision:
+        description: Exact default-branch revision for the runner release
+        type: string
+      release_notes:
+        description: Custom notes for a stable runner release
+        type: string
 
 env:
   RUSTFLAGS: ''
@@ -23,6 +32,17 @@ jobs:
     runs-on: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v4
+      - name: Verify runner release inputs
+        if: inputs.component == 'runner'
+        env:
+          VERSION: ${{ inputs.runner_version }}
+          REVISION: ${{ inputs.runner_revision }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" && "$GITHUB_SHA" == "$REVISION" ]] ||
+            { echo 'Dispatch from the default branch at the requested revision.' >&2; exit 1; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$VERSION" == "$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)" ]] ||
+            { echo 'The requested version must match the stable workspace version.' >&2; exit 1; }
       - uses: ./.github/actions/package-component
         id: package
         with:
@@ -30,13 +50,12 @@ jobs:
           image: ${{ matrix.image }}
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.component == 'fixtures' && 'fixtures' || format('{0}-{1}', inputs.component, steps.package.outputs.platform) }}
+          name: ${{ inputs.component }}-${{ steps.package.outputs.platform }}
           path: target/${{ inputs.component }}-assets/*.tar.gz*
           if-no-files-found: error
           compression-level: 0
 
   release:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-22.04
     permissions:
@@ -44,26 +63,31 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      RELEASE_TAG: ${{ github.ref_name }}
+      RELEASE_TAG: ${{ inputs.runner_version || github.ref_name }}
       COMPONENT: ${{ inputs.component }}
     steps:
+      - uses: actions/checkout@v4
+        if: inputs.component == 'runner'
       - uses: actions/download-artifact@v4
         with:
           path: assets
           merge-multiple: true
+      - name: Publish verified runners
+        if: inputs.component == 'runner'
+        env:
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: bash .github/scripts/publish-runner.sh assets
       - name: Attach release archives
+        if: inputs.component != 'runner'
         shell: bash
         run: |
-          create_flags=()
-          upload_flags=()
           case "$COMPONENT" in
-            runner) notes=''; upload_flags+=(--clobber) ;;
-            fixtures) notes='Shared RedSuite fixtures.'; create_flags+=(--latest=false) ;;
-            runtime) notes='Pinned Agave/Yellowstone runtime.'; create_flags+=(--latest=false) ;;
+            fixtures) notes='Shared RedSuite fixtures.' ;;
+            runtime) notes='Pinned Agave/Yellowstone runtime.' ;;
           esac
 
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" \
-              --notes "$notes" "${create_flags[@]}"
+            gh release create "$RELEASE_TAG" --verify-tag --draft --latest=false \
+              --title "$RELEASE_TAG" --notes "$notes"
           fi
-          gh release upload "$RELEASE_TAG" assets/*.tar.gz assets/*.tar.gz.sha256 "${upload_flags[@]}"
+          gh release upload "$RELEASE_TAG" assets/*.tar.gz assets/*.tar.gz.sha256
