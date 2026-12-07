@@ -2483,6 +2483,7 @@ dependencies = [
 [[package]]
 name = "magicblock-delegation-program-interface"
 version = "0.1.0"
+source = "git+https://github.com/magicblock-labs/delegation-program?branch=dlp-v2#8a8b69db4487165046554ef9c58dadd885c24822"
 dependencies = [
  "bincode",
  "borsh 1.8.1",
@@ -2502,7 +2503,7 @@ dependencies = [
  "solana-system-interface 3.2.0",
  "static_assertions",
  "strum",
- "thiserror 2.0.21",
+ "thiserror 1.0.69",
  "wheels",
 ]
 
