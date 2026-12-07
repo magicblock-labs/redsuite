@@ -8,6 +8,7 @@ pub mod scheduler;
 pub mod storage;
 
 use chainlink::projected_token_lifecycle::Mode as TokenMode;
+use magicblock_config::types::Remote;
 use redsuite_core::{
     catalog::{BasePreparation, ErGroup, Fixture, ScenarioEntry, DEFAULT},
     scenario, ChainCtx, PrivateErScenario, Scenario,
@@ -35,6 +36,16 @@ static CACHE: ErGroup = ErGroup {
     proxy: true,
     ..ErGroup::new("small-cache")
 };
+static WS_RECONNECT: ErGroup = websocket_only("ws-reconnect");
+static STALE_FETCH: ErGroup = websocket_only("stale-fetch");
+
+const fn websocket_only(label: &'static str) -> ErGroup {
+    ErGroup {
+        settings: |params| params.remotes.retain(|remote| !matches!(remote, Remote::Grpc(_))),
+        proxy: true,
+        ..ErGroup::new(label)
+    }
+}
 static STORAGE: ErGroup = ErGroup {
     settings: |p| {
         p.engine.blockstore.blocktime = Duration::from_millis(50);
@@ -121,6 +132,14 @@ pub fn catalog() -> Vec<ScenarioEntry> {
         scenario!(
             chainlink::cache_lifecycle::CacheLifecycle,
             exclusive(&CACHE, &[Fixture::RedlineProgram], ())
+        ),
+        scenario!(
+            chainlink::cache_lifecycle::StaleFetchOrdering,
+            exclusive(&STALE_FETCH, &[Fixture::RedlineProgram], ())
+        ),
+        scenario!(
+            chainlink::cache_lifecycle::WsReconnect,
+            exclusive(&WS_RECONNECT, &[Fixture::RedlineProgram], ())
         ),
         scenario!(
             committor::intent_execution_and_accounting::IntentExecutionAndAccounting,

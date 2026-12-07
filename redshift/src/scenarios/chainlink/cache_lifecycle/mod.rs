@@ -1,18 +1,23 @@
 mod pressure;
+mod reconnect;
+mod stale_fetch;
 mod transport;
 
-use crate::ACCOUNT_OWNERS;
+pub use reconnect::WsReconnect;
+pub use stale_fetch::StaleFetchOrdering;
+
+use crate::{program, ACCOUNT_OWNERS};
 use account::Account;
 use anyhow::{ensure, Context};
 use keypair::Keypair;
 use pubkey::Pubkey;
 use redsuite_core::{
-    netfault::{Faults, RuleHandle, Selector, Transport},
-    programs::{CellHeader, SettlementMode, REDLINE},
+    netfault::{Faults, RuleHandle, Selector},
+    programs::{CellHeader, CellId, SettlementMode, REDLINE},
     wait, BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
 use signer::Signer;
-use std::{rc::Rc, time::Duration};
+use std::{ops::Range, rc::Rc, time::Duration};
 
 pub const CACHE_CAPACITY: usize = 256;
 const FETCH_BATCH: usize = 32;
@@ -74,16 +79,7 @@ async fn churn_cache(er: &ErCtx, pool: &[Pubkey], previous: f64) -> Result<()> {
     Ok(())
 }
 
-/// Fault profiles with separate account state and a shared eviction pool.
-#[derive(Clone, Copy)]
-enum Mode {
-    /// Releases stale fetches amid eviction and reconnect churn.
-    StaleFetch,
-    /// Completes undelegation while HTTP/WS discovery paths are unavailable.
-    DiscoveryGap,
-}
-
-/// Checks stale-fetch ordering or reconnect recovery while preserving pending/delegated residents.
+/// Checks discovery through a transport gap while preserving pending/delegated residents.
 /// Runs warmed traffic throughout pressure so cache correctness is
 /// checked alongside execution progress.
 pub struct CacheLifecycle {
@@ -93,33 +89,15 @@ pub struct CacheLifecycle {
 }
 
 impl CacheLifecycle {
-    async fn hold_undelegation(
-        &self,
-        funder: &Keypair,
-        pending: &[Pubkey],
-        timeout: Duration,
-    ) -> Result<RuleHandle> {
-        let settlement = self
-            .faults
-            .stall(Selector::method("sendTransaction").http().request().account(&pending[0]));
-        let instruction = REDLINE
-            .batch()
-            .nonce(1)
-            .settle(funder.pubkey(), pending, SettlementMode::Undelegate)
-            .build();
-        self.er.submit_and_confirm(funder, &[instruction]).await?;
-        settlement.wait_hit(timeout).await?;
-        Ok(settlement)
-    }
-
-    /// Leaves gRPC as the only discovery source for these accounts.
-    fn blackout_discovery(&self, keys: &[Pubkey]) -> RuleHandle {
-        let ws = self.faults.stall(Selector::default().ws().response().notification());
+    /// Isolate gRPC discovery without disturbing the committor's signature subscriptions.
+    fn blackout_discovery(&self, keys: &[Pubkey]) {
         for key in keys {
-            self.faults.stall(Selector::methods(&FETCHES).http().response().account(key));
+            self.faults.stall(fetch_replies(key));
         }
-        self.faults.disconnect(Transport::Ws);
-        ws
+        self.faults.discard_notifications(Selector::methods(&[
+            "accountNotification",
+            "programNotification",
+        ]));
     }
 }
 
@@ -128,31 +106,106 @@ impl Scenario for CacheLifecycle {
         let faults = er.faults()?;
         Ok(Self { base, er, faults })
     }
-    /// Runs the no-eviction baseline before sharing one pool between the pressure cases.
+    /// Runs the same discovery gap with and without eviction pressure.
     async fn run(self) -> Result<()> {
         self.transport_baseline().await?;
         let pool = self.prepare_pool().await?;
-        self.pressure(Mode::DiscoveryGap, &pool).await?;
-        self.pressure(Mode::StaleFetch, &pool).await
+        self.pressure(&pool).await
     }
 }
 
 const ER_WRITE: u64 = 700;
 const BASE_REWRITE: u64 = 900;
 const BASE_REFRESH: u64 = 901;
-const FETCHES: [&str; 2] = ["getAccountInfo", "getMultipleAccounts"];
 
-/// Seeds from local state, then watches updates without a client fetch masking discovery failures.
-async fn await_local_value(er: &ErCtx, what: &str, keys: &[Pubkey], expected: u64) -> Result<()> {
-    let mut watch = er.api().watch_accounts(keys).await?;
-    watch.seed(er.local_accounts(&ACCOUNT_OWNERS, keys).await?)?;
-    watch.until(what, |accounts| check_value(accounts, expected)).await
+fn fetch_replies(key: &Pubkey) -> Selector {
+    Selector::methods(&["getAccountInfo", "getMultipleAccounts"])
+        .http()
+        .response()
+        .account(key)
+}
+
+async fn delegate_cells(
+    base: &BaseCtx,
+    funder: &Keypair,
+    validator: Pubkey,
+    indices: Range<usize>,
+) -> Result<()> {
+    let owner = funder.pubkey();
+    let delegates: Vec<_> = indices
+        .map(|index| {
+            REDLINE.delegate(
+                owner,
+                CellId::new(owner, index as u64),
+                Some(validator),
+                u32::MAX,
+            )
+        })
+        .collect();
+    base.submit_and_confirm(funder, &delegates).await?;
+    Ok(())
+}
+
+async fn hold_undelegation(
+    er: &ErCtx,
+    faults: &Faults,
+    funder: &Keypair,
+    pending: &[Pubkey],
+    timeout: Duration,
+) -> Result<RuleHandle> {
+    let settlement =
+        faults.stall(Selector::method("sendTransaction").http().request().account(&pending[0]));
+    er.cells(REDLINE, funder).settle(1, pending, SettlementMode::Undelegate).await?;
+    settlement.wait_hit(timeout).await?;
+    Ok(settlement)
+}
+
+async fn finish_undelegation(
+    base: &BaseCtx,
+    settlement: RuleHandle,
+    keys: &[Pubkey],
+    images: &[Option<Account>],
+) -> Result<()> {
+    settlement.remove();
+    base.api()
+        .await_accounts(keys, "base completes undelegation", |accounts| {
+            for (account, image) in accounts.iter().zip(images) {
+                let account = account.as_ref().context("settled account missing")?;
+                ensure!(
+                    account.owner == program::id()
+                        && image.as_ref().is_some_and(|image| account.data == image.data),
+                    "settled owner or data differs from the ER image"
+                );
+            }
+            Ok(())
+        })
+        .await
+}
+
+/// Waits for resident state without a client fetch masking discovery failures.
+async fn await_local_value(
+    er: &ErCtx,
+    what: &str,
+    keys: &[Pubkey],
+    expected: u64,
+) -> Result<Vec<Option<Account>>> {
+    er.api()
+        .await_query(what, async || {
+            let accounts = er.local_accounts(&ACCOUNT_OWNERS, keys).await?;
+            Ok(wait::check(
+                check_value(&accounts, expected).map(|()| accounts),
+            ))
+        })
+        .await
 }
 
 fn check_value(accounts: &[Option<Account>], expected: u64) -> Result<()> {
     for account in accounts {
         let actual = account.as_ref().and_then(|a| CellHeader::written_id(&a.data));
-        ensure!(actual == Some(expected));
+        ensure!(
+            actual == Some(expected),
+            "expected cell value {expected}, got {actual:?}"
+        );
     }
     Ok(())
 }

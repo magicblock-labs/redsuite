@@ -20,6 +20,7 @@ pub(super) fn request(transport: Transport, value: &Value) -> Operation {
         method: method.to_owned(),
         signatures: Vec::new(),
         accounts: Vec::new(),
+        subscription_ack: false,
     };
     match method {
         "getAccountInfo" | "accountSubscribe" | "programSubscribe" => {
