@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, rc::Rc};
 
-use anyhow::ensure;
+use anyhow::{ensure, Context};
 use delegation_program_interface as dpi;
 use instruction::Instruction;
 use keypair::Keypair;
@@ -147,10 +147,26 @@ impl PrivateErScenario for DlpV2BatchDelegate {
             let label = format!("Delegate {count} accounts");
             print_dlp_cu(&self.base, &[label.as_str()], &[signature]).await?;
 
-            for id in ids {
-                let cell = REDSHIFT.pda(id).0;
+            let source_buffer =
+                sdk::delegation::delegation_buffer_pda(&REDSHIFT.id(), &REDSHIFT.pda(ids[0]).0);
+            for id in &ids {
+                let cell = REDSHIFT.pda(*id).0;
+                let account =
+                    self.base.account(&cell).await?.context("delegated account missing")?;
+                ensure!(
+                    account.owner == dpi::id(),
+                    "delegated account has wrong owner"
+                );
+                ensure!(
+                    CellHeader::try_decode(&account.data)?.id == *id,
+                    "delegated account data changed"
+                );
                 ensure!(self.base.account(&dpi::delegation_state_pda(&cell)).await?.is_some());
             }
+            ensure!(
+                self.base.account(&source_buffer).await?.is_none(),
+                "source buffer was not closed"
+            );
         }
         Ok(())
     }
