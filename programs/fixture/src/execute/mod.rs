@@ -368,7 +368,7 @@ fn delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], indices: &[u64]) -
     if indices.is_empty() || accounts.len() != 9 + 2 * indices.len() {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
-    let [payer, owner, cluster, system, protocol_fee_vault, surplus_vault, source_buffer, remaining @ ..] =
+    let [payer, owner, cluster, protocol_fee_vault, surplus_vault, source_buffer, system, remaining @ ..] =
         accounts
     else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -434,10 +434,10 @@ fn delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], indices: &[u64]) -
             payer,
             owner_program: owner,
             delegation_cluster: cluster,
-            system_program: system,
             protocol_fee_vault,
             surplus_vault,
             source_buffer,
+            system_program: system,
             delegation_program: dlp,
         },
         &entries,

@@ -121,10 +121,10 @@ impl Program {
             AccountMeta::new(payer, true),
             AccountMeta::new_readonly(self.id, false),
             AccountMeta::new_readonly(cluster, false),
-            AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new(dpi::legacy::pda::fees_vault_pda(), false),
             AccountMeta::new(dpi::surplus_vault_pda(&cluster), false),
             AccountMeta::new(source_buffer, false),
+            AccountMeta::new_readonly(system_program::ID, false),
         ]);
         for id in ids {
             let cell = self.pda(*id).0;
