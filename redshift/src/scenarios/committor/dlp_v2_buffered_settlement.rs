@@ -66,7 +66,7 @@ impl Scenario for DlpV2BufferedSettlement {
                 instructions
                     .iter()
                     .any(|data| data.starts_with(&dpi::Instruction::CommitStaged.to_vec())),
-                "settlement did not use a v2 StateBuffer"
+                "settlement did not use a v2 PayloadBuffer"
             );
 
             let undelegate = matches!(mode, SettlementMode::Undelegate);
@@ -95,20 +95,30 @@ impl Scenario for DlpV2BufferedSettlement {
                 ensure!(fixture.commit_id(&cell).await? == 1);
             }
 
-            let buffer = dpi::state_buffer_pda(&cell, 1, &fixture.er.identity());
+            let buffer = dpi::payload_buffer_pda(&fixture.er.identity(), &cell);
             fixture
                 .base
                 .api()
                 .await_accounts(&[buffer], "v2 buffer cleanup", |accounts| {
-                    ensure!(accounts[0].is_none(), "StateBuffer was not closed");
+                    ensure!(
+                        accounts[0].is_none() == undelegate,
+                        if undelegate {
+                            "PayloadBuffer was not closed after undelegation"
+                        } else {
+                            "PayloadBuffer was closed after an ordinary commit"
+                        }
+                    );
                     Ok(())
                 })
                 .await?;
             let signatures = fixture.base.api().get_signatures_for_address(&buffer, 64).await?;
             let instructions = fixture.dlp_instructions(&signatures).await?;
-            for instruction in
-                [dpi::Instruction::WriteStateBuffer, dpi::Instruction::CloseStateBuffer]
-            {
+            let expected = if undelegate {
+                &[dpi::Instruction::WriteBuffer, dpi::Instruction::CloseBuffer][..]
+            } else {
+                &[dpi::Instruction::WriteBuffer][..]
+            };
+            for instruction in expected {
                 ensure!(
                     instructions.iter().any(|data| data.starts_with(&instruction.to_vec())),
                     "missing {instruction:?}"

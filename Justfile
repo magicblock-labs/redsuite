@@ -53,7 +53,7 @@ dlp-lifecycle: base-restart
 dlp-batch-delegate: base-restart
     @just _test dlp_v2_batch_delegate
 
-# Run the same direct lifecycle through WriteStateBuffer and CommitStaged.
+# Run the same direct lifecycle through WriteBuffer and CommitStaged.
 dlp-buffered-lifecycle: base-restart
     @just _test dlp_v2_buffered_lifecycle
 

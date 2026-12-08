@@ -110,13 +110,13 @@ impl Fixture {
         surplus_lamports: u64,
     ) -> Result<Pubkey> {
         let id = CellId::new(self.payer.pubkey(), index);
-        let initial_space = space.min(dpi::StateBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE as u32);
+        let initial_space = space.min(dpi::PayloadBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE as u32);
         let (create, cell) = REDSHIFT.create(self.payer.pubkey(), id, initial_space);
         self.base.submit_and_confirm(&self.payer, &[create]).await?;
         let mut current_space = initial_space;
         while current_space < space {
             current_space = current_space
-                .saturating_add(dpi::StateBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE as u32)
+                .saturating_add(dpi::PayloadBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE as u32)
                 .min(space);
             self.base
                 .submit_and_confirm(
@@ -140,7 +140,7 @@ impl Fixture {
             .context("cell missing before delegation")?
             .lamports;
         let delegate_buffer = sdk::delegation::delegation_buffer_pda(&REDSHIFT.id(), &cell);
-        if space as usize > dpi::StateBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE {
+        if space as usize > dpi::PayloadBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE {
             while self
                 .base
                 .account(&delegate_buffer)
