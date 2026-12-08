@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use anyhow::{ensure, Context};
 use delegation_program_interface::{
-    self as dpi, CommitPayloadKind, CommitStagedArgs, UndelegateArgs, WriteStateBufferArgs,
+    self as dpi, CommitPayloadKind, CommitStagedArgs, UndelegateArgs, WriteBufferArgs,
 };
 use keypair::Keypair;
 use pubkey::Pubkey;
@@ -122,28 +122,35 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
             .lamports;
 
         let signatures = self.commit(cell, 1, false).await?;
-        let write_label = format!("WriteStateBuffer ({data_len} bytes)");
+        let write_label = format!("WriteBuffer ({data_len} bytes)");
         let commit_label = format!("CommitStaged ({data_len} bytes)");
-        print_dlp_cu(
-            &self.base,
-            &[&write_label, &commit_label, "CloseStateBuffer"],
-            &signatures,
-        )
-        .await?;
+        print_dlp_cu(&self.base, &[&write_label, &commit_label], &signatures).await?;
+        let payload_buffer = dpi::payload_buffer_pda(&self.validator.pubkey(), &cell);
+        let buffer_data_len = self
+            .base
+            .account(&payload_buffer)
+            .await?
+            .context("payload buffer missing after first commit")?
+            .data
+            .len();
         ensure!(
             self.base.account(&cell).await?.context("delegated cell missing")?.lamports
                 == base_lamports
         );
 
         let signatures = self.commit(cell, 2, true).await?;
-        let write_label = format!("WriteStateBuffer (undelegation, {data_len} bytes)");
+        let write_label = format!("WriteBuffer (undelegation, {data_len} bytes)");
         let commit_label = format!("CommitStaged (undelegation, {data_len} bytes)");
-        print_dlp_cu(
-            &self.base,
-            &[&write_label, &commit_label, "CloseStateBuffer (undelegation)"],
-            &signatures,
-        )
-        .await?;
+        print_dlp_cu(&self.base, &[&write_label, &commit_label], &signatures).await?;
+        ensure!(
+            self.base
+                .account(&payload_buffer)
+                .await?
+                .context("reused payload buffer missing")?
+                .data
+                .len()
+                == buffer_data_len
+        );
         ensure!(
             self.base
                 .account(&self.validator.pubkey())
@@ -167,7 +174,7 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
                     None,
                     UndelegateArgs {
                         settlement_lamports: opening_lamports,
-                        state_buffer_commit_seq: None,
+                        payload_generation: None,
                     },
                 )?],
             )
@@ -175,6 +182,21 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
         let label = format!("Undelegate ({data_len} bytes)");
         print_dlp_cu(&self.base, &[&label], &[undelegate]).await?;
         print_base_logs(&self.base, &label, &[undelegate]).await;
+
+        let close = self
+            .base
+            .submit_and_confirm_with(
+                &self.payer,
+                &[&self.validator],
+                &[dpi::instruction::close_buffer(
+                    self.validator.pubkey(),
+                    cell,
+                    self.payer.pubkey(),
+                )?],
+            )
+            .await?;
+        print_dlp_cu(&self.base, &["CloseBuffer"], &[close]).await?;
+        ensure!(self.base.account(&payload_buffer).await?.is_none());
 
         let account = self.base.account(&cell).await?.context("undelegated cell missing")?;
         ensure!(account.owner == REDSHIFT.id());
@@ -198,7 +220,7 @@ impl DlpV2BufferedLifecycle {
         cell: Pubkey,
         commit_seq: u32,
         allow_undelegation: bool,
-    ) -> Result<[Signature; 3]> {
+    ) -> Result<[Signature; 2]> {
         let account = self.base.account(&cell).await?.context("delegated cell missing")?;
         let total_len = u32::try_from(account.data.len()).context("cell data exceeds u32")?;
         let write = self
@@ -206,12 +228,12 @@ impl DlpV2BufferedLifecycle {
             .submit_and_confirm_with(
                 &self.payer,
                 &[&self.validator],
-                &[dpi::instruction::write_state_buffer(
+                &[dpi::instruction::write_buffer(
                     self.payer.pubkey(),
                     self.validator.pubkey(),
-                    cell,
-                    WriteStateBufferArgs {
-                        commit_seq,
+                    WriteBufferArgs {
+                        buffer_id: cell,
+                        generation: u64::from(commit_seq),
                         total_len,
                         offset: 0,
                         chunk: account.data,
@@ -228,36 +250,16 @@ impl DlpV2BufferedLifecycle {
                     self.validator.pubkey(),
                     self.cluster,
                     cell,
+                    dpi::payload_buffer_pda(&self.validator.pubkey(), &cell),
                     CommitStagedArgs {
                         commit_seq,
+                        payload_generation: u64::from(commit_seq),
                         allow_undelegation,
                         payload_kind: CommitPayloadKind::FullData.value(),
                     },
                 )?],
             )
             .await?;
-        let close = self
-            .base
-            .submit_and_confirm_with(
-                &self.payer,
-                &[&self.validator],
-                &[dpi::instruction::close_state_buffer(
-                    self.validator.pubkey(),
-                    cell,
-                    commit_seq,
-                    self.payer.pubkey(),
-                )?],
-            )
-            .await?;
-        ensure!(self
-            .base
-            .account(&dpi::state_buffer_pda(
-                &cell,
-                commit_seq,
-                &self.validator.pubkey(),
-            ))
-            .await?
-            .is_none());
-        Ok([write, finalize, close])
+        Ok([write, finalize])
     }
 }
