@@ -365,12 +365,25 @@ fn delegate(
 }
 
 fn delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], indices: &[u64]) -> ProgramResult {
-    if indices.is_empty() || accounts.len() != 9 + 2 * indices.len() {
+    let inline_account_count = 8 + 2 * indices.len();
+    let staged_account_count = inline_account_count + 1;
+    if indices.is_empty() || ![inline_account_count, staged_account_count].contains(&accounts.len())
+    {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
-    let [payer, owner, cluster, protocol_fee_vault, surplus_vault, source_buffer, system, remaining @ ..] =
-        accounts
+    let [payer, owner, cluster, protocol_fee_vault, surplus_vault, remaining @ ..] = accounts
     else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let (source_buffer, remaining) = if accounts.len() == staged_account_count {
+        let [source_buffer, remaining @ ..] = remaining else {
+            return Err(ProgramError::NotEnoughAccountKeys);
+        };
+        (Some(source_buffer), remaining)
+    } else {
+        (None, remaining)
+    };
+    let [system, remaining @ ..] = remaining else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let (account_pairs, tail) = remaining.split_at(2 * indices.len());
