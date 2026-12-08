@@ -4,11 +4,15 @@ use pubkey::Pubkey;
 use sdk::{
     consts::EXTERNAL_UNDELEGATE_DISCRIMINATOR,
     cpi::{delegate_account, undelegate_account, DelegateAccounts, DelegateConfig},
+    delegation::{
+        delegate_accounts as delegate_accounts_v2, DelegateAccounts as DelegateAccountsV2,
+        DelegateEntry as DelegateEntryV2,
+    },
     utils::{create_pda, grow_account},
 };
 use solana_program::{
     account_info::AccountInfo,
-    entrypoint::{ProgramResult, MAX_PERMITTED_DATA_INCREASE},
+    entrypoint::ProgramResult,
     msg,
     program::{invoke, invoke_signed},
     program_error::ProgramError,
@@ -361,15 +365,15 @@ fn delegate(
 }
 
 fn delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], indices: &[u64]) -> ProgramResult {
-    if indices.is_empty() || accounts.len() != 8 + 3 * indices.len() {
+    if indices.is_empty() || accounts.len() != 9 + 2 * indices.len() {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
-    let [payer, owner, cluster, system, _protocol_fee_vault, _surplus_vault, remaining @ ..] =
+    let [payer, owner, cluster, protocol_fee_vault, surplus_vault, source_buffer, system, remaining @ ..] =
         accounts
     else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    let (account_triplets, tail) = remaining.split_at(3 * indices.len());
+    let (account_pairs, tail) = remaining.split_at(2 * indices.len());
     let [dlp, authority] = tail else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -393,12 +397,9 @@ fn delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], indices: &[u64]) -
         .zip(&bumps)
         .map(|((id, index), bump)| [CellId::SEED, id.authority.as_ref(), index, bump])
         .collect();
-    let mut delegated_accounts = Vec::with_capacity(ids.len());
 
-    for ((id, account_triplet), cell_signer) in
-        ids.iter().zip(account_triplets.chunks_exact(3)).zip(&cell_signers)
-    {
-        let [cell, buffer, _state] = account_triplet else {
+    for (id, account_pair) in ids.iter().zip(account_pairs.chunks_exact(2)) {
+        let [cell, _state] = account_pair else {
             return Err(ProgramError::NotEnoughAccountKeys);
         };
         let address = id.pda(program_id).0;
@@ -412,54 +413,35 @@ fn delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], indices: &[u64]) -
         {
             return Err(ProgramError::InvalidSeeds);
         }
-
-        let buffer_prefix = [dpi::legacy::pda::DELEGATE_BUFFER_TAG, cell.key.as_ref()];
-        let buffer_bump = [Pubkey::find_program_address(&buffer_prefix, program_id).1];
-        let buffer_signer = [buffer_prefix[0], buffer_prefix[1], buffer_bump.as_slice()];
-        if buffer.lamports() == 0 {
-            if cell.data_len() > MAX_PERMITTED_DATA_INCREASE {
-                return Err(ProgramError::AccountDataTooSmall);
-            }
-            create_pda(
-                buffer,
-                program_id,
-                cell.data_len(),
-                &[&buffer_signer],
-                system,
-                payer,
-                false,
-            )?;
-        } else if buffer.owner != program_id || buffer.data_len() != cell.data_len() {
-            return Err(ProgramError::InvalidAccountData);
-        }
-        buffer.try_borrow_mut_data()?.copy_from_slice(&cell.try_borrow_data()?);
-        cell.try_borrow_mut_data()?.fill(0);
-        cell.assign(system.key);
-        invoke_signed(
-            &system_instruction::assign(cell.key, dlp.key),
-            &[cell.clone(), system.clone()],
-            &[cell_signer],
-        )?;
-
-        delegated_accounts.push(*cell.key);
     }
 
-    let instruction =
-        dpi::instruction::delegate_many(*payer.key, *program_id, *cluster.key, delegated_accounts)
-            .map_err(|_| ProgramError::InvalidInstructionData)?;
-    let signers: Vec<&[&[u8]]> = cell_signers.iter().map(|seeds| seeds.as_slice()).collect();
-    invoke_signed(&instruction, accounts, &signers)?;
-
-    for account_triplet in account_triplets.chunks_exact(3) {
-        let [cell, buffer, _state] = account_triplet else {
-            return Err(ProgramError::NotEnoughAccountKeys);
-        };
-        let buffer_prefix = [dpi::legacy::pda::DELEGATE_BUFFER_TAG, cell.key.as_ref()];
-        let buffer_bump = [Pubkey::find_program_address(&buffer_prefix, program_id).1];
-        let buffer_signer = [buffer_prefix[0], buffer_prefix[1], buffer_bump.as_slice()];
-        sdk::utils::close_pda_with_system_transfer(buffer, &[&buffer_signer], payer, system)?;
-    }
-    Ok(())
+    let entries: Vec<_> = account_pairs
+        .chunks_exact(2)
+        .zip(&cell_signers)
+        .map(|(account_pair, signer_seeds)| {
+            let [delegated_account, delegation_state] = account_pair else {
+                return Err(ProgramError::NotEnoughAccountKeys);
+            };
+            Ok(DelegateEntryV2 {
+                delegated_account,
+                delegation_state,
+                signer_seeds,
+            })
+        })
+        .collect::<Result<_, ProgramError>>()?;
+    delegate_accounts_v2(
+        DelegateAccountsV2 {
+            payer,
+            owner_program: owner,
+            delegation_cluster: cluster,
+            protocol_fee_vault,
+            surplus_vault,
+            source_buffer,
+            system_program: system,
+            delegation_program: dlp,
+        },
+        &entries,
+    )
 }
 
 fn prepare_delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], id: CellId) -> ProgramResult {
@@ -475,7 +457,7 @@ fn prepare_delegate_v2(program_id: &Pubkey, accounts: &[AccountInfo], id: CellId
     {
         return Err(ProgramError::InvalidSeeds);
     }
-    let buffer_prefix = [dpi::legacy::pda::DELEGATE_BUFFER_TAG, cell.key.as_ref()];
+    let buffer_prefix = [sdk::delegation::DELEGATION_BUFFER_SEED, cell.key.as_ref()];
     let buffer_bump = [Pubkey::find_program_address(&buffer_prefix, program_id).1];
     let buffer_seeds = [buffer_prefix[0], buffer_prefix[1], buffer_bump.as_slice()];
     grow_account(

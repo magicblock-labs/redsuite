@@ -54,11 +54,28 @@ use crate::{
 pub const BLOCK_CLEANED_UP: i64 = -32001;
 
 /// A known execution failure, distinct from an unconfirmed or transport-failed submission.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error)]
 #[error("transaction failed on-chain: {err:?}")]
 pub struct TxError {
     pub err: TransactionError,
+    /// Program logs from the confirmed transaction, retained for failure diagnostics.
+    pub logs: Vec<String>,
 }
+
+impl TxError {
+    fn new(err: TransactionError) -> Self {
+        Self { err, logs: Vec::new() }
+    }
+}
+
+// Program logs are diagnostics; they do not change the execution failure.
+impl PartialEq for TxError {
+    fn eq(&self, other: &Self) -> bool {
+        self.err == other.err
+    }
+}
+
+impl Eq for TxError {}
 
 /// Typed refusal outcomes available to negative scenarios without inspecting an erased error chain.
 /// Transport, decoding, and confirmation-timeout failures remain in the outer `Result`.
