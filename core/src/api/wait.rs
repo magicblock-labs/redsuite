@@ -179,7 +179,7 @@ impl Api {
     /// Registers notifications before consulting HTTP status, covering already-executed signatures.
     /// Execution failure is an inner error; transport failure or unknown outcome is an outer error.
     pub async fn try_confirm(&self, signature: &Signature) -> Result<result::Result<(), TxError>> {
-        time::timeout(NETWORK_TIMEOUT, async {
+        let outcome = time::timeout(NETWORK_TIMEOUT, async {
             let events = self.events().await?;
             let mut subscription =
                 events.signature(signature, CommitmentConfig::confirmed()).await?;
@@ -188,11 +188,11 @@ impl Api {
                 ..
             }) = subscription.try_next()?
             {
-                return Ok(result.err.map_or(Ok(()), |err| Err(TxError { err: err.into() })));
+                return Ok(result.err.map_or(Ok(()), |err| Err(TxError::new(err.into()))));
             }
             if let Some(status) = self.get_signature_status(signature).await? {
                 if let Some(err) = status.err {
-                    return Ok(Err(TxError { err }));
+                    return Ok(Err(TxError::new(err)));
                 }
                 if status.satisfies_commitment(CommitmentConfig::confirmed()) {
                     return Ok(Ok(()));
@@ -201,7 +201,11 @@ impl Api {
             Self::signature_outcome(&mut subscription).await
         })
         .await
-        .map_err(|_| ConfirmTimeout)?
+        .map_err(|_| ConfirmTimeout)??;
+        match outcome {
+            Ok(()) => Ok(Ok(())),
+            Err(error) => Ok(Err(self.with_transaction_logs(signature, error).await)),
+        }
     }
 
     /// Ignores received-signature notifications; completes only on a processed signature result.
@@ -211,9 +215,18 @@ impl Api {
         loop {
             let update = subscription.next().await?;
             if let RpcSignatureResult::ProcessedSignature(result) = update.value {
-                return Ok(result.err.map_or(Ok(()), |err| Err(TxError { err: err.into() })));
+                return Ok(result.err.map_or(Ok(()), |err| Err(TxError::new(err.into()))));
             }
         }
+    }
+
+    async fn with_transaction_logs(&self, signature: &Signature, mut error: TxError) -> TxError {
+        if let Ok(transaction) = self.await_transaction(signature).await {
+            if let Ok(meta) = super::transaction_meta(&transaction) {
+                error.logs = super::transaction_logs(meta).to_vec();
+            }
+        }
+        error
     }
 
     pub async fn send_and_confirm(&self, transaction: &Transaction) -> Result<Signature> {
@@ -226,18 +239,25 @@ impl Api {
         transaction: &Transaction,
     ) -> Result<result::Result<Signature, SendError>> {
         let signature = transaction.signatures[0];
-        time::timeout(NETWORK_TIMEOUT, async {
+        let outcome = time::timeout(NETWORK_TIMEOUT, async {
             let events = self.events().await?;
             let mut subscription =
                 events.signature(&signature, CommitmentConfig::confirmed()).await?;
             if let Err(error) = self.try_send_transaction(transaction).await? {
-                return Ok(Err(error.into()));
+                return Ok::<result::Result<Signature, SendError>, Error>(Err(error.into()));
             }
             let outcome = Self::signature_outcome(&mut subscription).await?;
-            Ok(outcome.map(|()| signature).map_err(Into::into))
+            Ok::<_, Error>(outcome.map(|()| signature).map_err(Into::into))
         })
         .await
-        .map_err(|_| ConfirmTimeout)?
+        .map_err(|_| ConfirmTimeout)??;
+        match outcome {
+            Ok(signature) => Ok(Ok(signature)),
+            Err(SendError::Execution(error)) => Ok(Err(SendError::Execution(
+                self.with_transaction_logs(&signature, error).await,
+            ))),
+            Err(error) => Ok(Err(error)),
+        }
     }
 
     pub async fn await_transaction(
