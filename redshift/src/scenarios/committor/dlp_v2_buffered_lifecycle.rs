@@ -69,12 +69,10 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
                 &[system::transfer(&self.payer.pubkey(), &cell, SURPLUS_LAMPORTS)],
             )
             .await?;
-        let opening_lamports = self
-            .base
-            .account(&cell)
-            .await?
-            .context("cell missing before delegation")?
-            .lamports;
+        let opening_account =
+            self.base.account(&cell).await?.context("cell missing before delegation")?;
+        let opening_lamports = opening_account.lamports;
+        let data_len = opening_account.data.len();
         let surplus_vault = dpi::surplus_vault_pda(&self.cluster);
         let vault_lamports = self
             .base
@@ -89,7 +87,8 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
                 &[REDSHIFT.delegate_v2(self.payer.pubkey(), id, self.cluster)],
             )
             .await?;
-        print_dlp_cu(&self.base, &["DelegateInline"], &[delegate]).await?;
+        let label = format!("DelegateInline ({data_len} bytes)");
+        print_dlp_cu(&self.base, &[&label], &[delegate]).await?;
 
         let delegated = self.base.account(&cell).await?.context("delegated cell missing")?;
         let state = self
@@ -124,9 +123,11 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
             .lamports;
 
         let signatures = self.commit(cell, 1, false).await?;
+        let write_label = format!("WriteStateBuffer ({data_len} bytes)");
+        let commit_label = format!("CommitFinalizeFromBuffer ({data_len} bytes)");
         print_dlp_cu(
             &self.base,
-            &["WriteStateBuffer", "CommitFinalizeFromBuffer", "CloseStateBuffer"],
+            &[&write_label, &commit_label, "CloseStateBuffer"],
             &signatures,
         )
         .await?;
@@ -136,13 +137,11 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
         );
 
         let signatures = self.commit(cell, 2, true).await?;
+        let write_label = format!("WriteStateBuffer (undelegation, {data_len} bytes)");
+        let commit_label = format!("CommitFinalizeFromBuffer (undelegation, {data_len} bytes)");
         print_dlp_cu(
             &self.base,
-            &[
-                "WriteStateBuffer (undelegation)",
-                "CommitFinalizeFromBuffer (undelegation)",
-                "CloseStateBuffer (undelegation)",
-            ],
+            &[&write_label, &commit_label, "CloseStateBuffer (undelegation)"],
             &signatures,
         )
         .await?;
@@ -174,8 +173,9 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
                 )?],
             )
             .await?;
-        print_dlp_cu(&self.base, &["Undelegate"], &[undelegate]).await?;
-        print_base_logs(&self.base, "Undelegate", &[undelegate]).await;
+        let label = format!("Undelegate ({data_len} bytes)");
+        print_dlp_cu(&self.base, &[&label], &[undelegate]).await?;
+        print_base_logs(&self.base, &label, &[undelegate]).await;
 
         let account = self.base.account(&cell).await?.context("undelegated cell missing")?;
         ensure!(account.owner == REDSHIFT.id());

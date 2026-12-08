@@ -19,6 +19,7 @@ use transaction::versioned::VersionedTransaction;
 use super::v2::{print_base_logs, print_dlp_cu};
 
 const BATCH_SIZES: [usize; 5] = [1, 5, 10, 16, 20];
+const BATCH_PAYLOAD_LEN: usize = 8 * 1024;
 const COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
 const LOOKUP_TABLE_EXTEND_SIZE: usize = 20;
 
@@ -67,13 +68,17 @@ impl PrivateErScenario for DlpV2BatchDelegate {
                 .collect();
             next_index += count as u64;
 
-            for id in &ids {
-                let (create, _) =
-                    REDSHIFT.create(self.payer.pubkey(), *id, CellHeader::SIZE as u32);
+            let base_space = BATCH_PAYLOAD_LEN / count;
+            let extra_bytes = BATCH_PAYLOAD_LEN % count;
+            for (index, id) in ids.iter().enumerate() {
+                let space = base_space + usize::from(index < extra_bytes);
+                ensure!(space >= CellHeader::SIZE);
+                let (create, _) = REDSHIFT.create(self.payer.pubkey(), *id, space as u32);
                 self.base.submit_and_confirm(&self.payer, &[create]).await?;
             }
             batches.push((
                 count,
+                BATCH_PAYLOAD_LEN,
                 ids.clone(),
                 REDSHIFT.delegate_v2_many(self.payer.pubkey(), &ids, self.cluster),
             ));
@@ -81,7 +86,7 @@ impl PrivateErScenario for DlpV2BatchDelegate {
 
         let addresses: Vec<_> = batches
             .iter()
-            .flat_map(|(_, _, instruction)| &instruction.accounts)
+            .flat_map(|(_, _, _, instruction)| &instruction.accounts)
             .filter(|meta| !meta.is_signer)
             .map(|meta| meta.pubkey)
             .collect::<BTreeSet<_>>()
@@ -108,7 +113,7 @@ impl PrivateErScenario for DlpV2BatchDelegate {
         self.base.api().await_slot(extended_slot + 1).await?;
         let lookup_table = AddressLookupTableAccount { key: lookup_table, addresses };
 
-        for (count, ids, instruction) in batches {
+        for (count, payload_len, ids, instruction) in batches {
             let instructions = [compute_unit_limit(), instruction];
             let message = v0::Message::try_compile(
                 &self.payer.pubkey(),
@@ -131,20 +136,20 @@ impl PrivateErScenario for DlpV2BatchDelegate {
                     "20-account batch failed for an unexpected reason"
                 );
                 println!(
-                    "DelegateInline 20 accounts: rejected by the SDK before DLP CPI (invoke_signed allows at most 16 signers)"
+                    "DelegateInline 20 accounts ({payload_len} bytes): rejected by the SDK before DLP CPI (invoke_signed allows at most 16 signers)"
                 );
                 continue;
             }
             if let Err(error) = outcome {
                 print_base_logs(
                     &self.base,
-                    &format!("DelegateInline {count} accounts"),
+                    &format!("DelegateInline {count} accounts ({payload_len} bytes)"),
                     &[signature],
                 )
                 .await;
                 return Err(error.into());
             }
-            let label = format!("DelegateInline {count} accounts");
+            let label = format!("DelegateInline {count} accounts ({payload_len} bytes)");
             print_dlp_cu(&self.base, &[label.as_str()], &[signature]).await?;
 
             let source_buffer =

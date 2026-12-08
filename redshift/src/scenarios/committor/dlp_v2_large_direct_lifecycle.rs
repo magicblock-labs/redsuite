@@ -51,7 +51,7 @@ impl Scenario for DlpV2LargeDirectLifecycle {
         ensure!(initial.owner == REDSHIFT.id());
         ensure!(initial_base.owner == dpi::id());
         ensure!(initial.data == initial_base.data);
-        println!("Delegate {cell} ({} bytes)", initial.data.len());
+        println!("DelegateStaged {cell} ({} bytes)", initial.data.len());
         let delegated_lamports = initial.lamports;
         verify_committed_state(
             &fixture,
