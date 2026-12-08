@@ -287,8 +287,8 @@ fn ensure_buffered_commit(instructions: &[Vec<u8>]) -> Result<()> {
     ensure!(
         instructions
             .iter()
-            .any(|data| data.starts_with(&dpi::Instruction::CommitFinalizeFromBuffer.to_vec())),
-        "large settlement did not use CommitFinalizeFromBuffer"
+            .any(|data| data.starts_with(&dpi::Instruction::CommitStaged.to_vec())),
+        "large settlement did not use CommitStaged"
     );
     Ok(())
 }

@@ -2,8 +2,7 @@ use std::rc::Rc;
 
 use anyhow::{ensure, Context};
 use delegation_program_interface::{
-    self as dpi, CommitFinalizeFromBufferArgs, CommitPayloadKind, UndelegateArgs,
-    WriteStateBufferArgs,
+    self as dpi, CommitPayloadKind, CommitStagedArgs, UndelegateArgs, WriteStateBufferArgs,
 };
 use keypair::Keypair;
 use pubkey::Pubkey;
@@ -124,7 +123,7 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
 
         let signatures = self.commit(cell, 1, false).await?;
         let write_label = format!("WriteStateBuffer ({data_len} bytes)");
-        let commit_label = format!("CommitFinalizeFromBuffer ({data_len} bytes)");
+        let commit_label = format!("CommitStaged ({data_len} bytes)");
         print_dlp_cu(
             &self.base,
             &[&write_label, &commit_label, "CloseStateBuffer"],
@@ -138,7 +137,7 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
 
         let signatures = self.commit(cell, 2, true).await?;
         let write_label = format!("WriteStateBuffer (undelegation, {data_len} bytes)");
-        let commit_label = format!("CommitFinalizeFromBuffer (undelegation, {data_len} bytes)");
+        let commit_label = format!("CommitStaged (undelegation, {data_len} bytes)");
         print_dlp_cu(
             &self.base,
             &[&write_label, &commit_label, "CloseStateBuffer (undelegation)"],
@@ -225,11 +224,11 @@ impl DlpV2BufferedLifecycle {
             .submit_and_confirm_with(
                 &self.payer,
                 &[&self.validator],
-                &[dpi::instruction::commit_finalize_from_buffer(
+                &[dpi::instruction::commit_staged(
                     self.validator.pubkey(),
                     self.cluster,
                     cell,
-                    CommitFinalizeFromBufferArgs {
+                    CommitStagedArgs {
                         commit_seq,
                         allow_undelegation,
                         payload_kind: CommitPayloadKind::FullData.value(),
