@@ -139,11 +139,7 @@ impl Fixture {
             .await?
             .context("cell missing before delegation")?
             .lamports;
-        let delegate_buffer =
-            dpi::legacy::pda::delegate_buffer_pda_from_delegated_account_and_owner_program(
-                &cell,
-                &REDSHIFT.id(),
-            );
+        let delegate_buffer = sdk::delegation::delegation_buffer_pda(&REDSHIFT.id(), &cell);
         if space as usize > dpi::StateBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE {
             while self
                 .base
@@ -160,12 +156,12 @@ impl Fixture {
                     .await?;
             }
         }
-        self.base
-            .submit_and_confirm(
-                &self.payer,
-                &[REDSHIFT.delegate_v2(self.payer.pubkey(), id, self.cluster)],
-            )
-            .await?;
+        let delegate = if space as usize <= dpi::instruction::MAX_INLINE_DELEGATE_PAYLOAD_LEN {
+            REDSHIFT.delegate_v2(self.payer.pubkey(), id, self.cluster)
+        } else {
+            REDSHIFT.delegate_v2_staged(self.payer.pubkey(), id, self.cluster)
+        };
+        self.base.submit_and_confirm(&self.payer, &[delegate]).await?;
         ensure!(
             self.base.account(&delegate_buffer).await?.is_none(),
             "temporary delegation buffer was not closed"
