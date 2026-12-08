@@ -65,8 +65,7 @@ impl Scenario for DlpV2BufferedSettlement {
             ensure!(
                 instructions
                     .iter()
-                    .any(|data| data
-                        .starts_with(&dpi::Instruction::CommitFinalizeFromBuffer.to_vec())),
+                    .any(|data| data.starts_with(&dpi::Instruction::CommitStaged.to_vec())),
                 "settlement did not use a v2 StateBuffer"
             );
 
