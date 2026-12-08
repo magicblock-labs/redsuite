@@ -363,6 +363,7 @@ impl Scenario for TokenRpcViews {
     /// Checks a concurrent valid-read burst before malformed filter/account requests.
     async fn run(self) -> Result<()> {
         self.check_reads().await?;
+        self.check_mixed_batch().await?;
         self.check_invalid_filters().await
     }
 }
@@ -379,6 +380,32 @@ impl TokenRpcViews {
             outcome?;
         }
 
+        Ok(())
+    }
+
+    /// Checks default base64 and positional nulls using distinct token images
+    /// that would exceed the base58 byte limit.
+    async fn check_mixed_batch(&self) -> Result<()> {
+        let fixture = &self.fixture;
+        let keys =
+            [fixture.ata_a, Keypair::new().pubkey(), fixture.ata_b].map(|key| key.to_string());
+        let accounts: Vec<Option<UiAccount>> =
+            self.client.call_value(RpcRequest::GetMultipleAccounts, &(keys,)).await?;
+        let [Some(first), None, Some(last)] = accounts.as_slice() else {
+            anyhow::bail!("expected two token accounts with a null in between: {accounts:?}");
+        };
+        for (account, owner, amount) in [
+            (first, fixture.owner_a, OWNER_A_BALANCE),
+            (last, fixture.owner_b, OWNER_B_BALANCE),
+        ] {
+            let view = token_view(account)?;
+            ensure!(
+                view.encoding == "base64",
+                "getMultipleAccounts must default to base64"
+            );
+            ensure!(view.mint == Some(fixture.mint));
+            ensure!(view.owner == Some(owner) && view.amount == Some(amount));
+        }
         Ok(())
     }
 
