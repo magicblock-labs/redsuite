@@ -61,10 +61,13 @@ fn send_signal(pid: u32, signal: &str) {
 
 // Intentional crash tests skip SIGTERM so the validator cannot flush on the way down.
 async fn terminate(child: &mut Child, hard_kill: bool) -> Result<(ExitStatus, bool)> {
+    let pid = child.id();
     if let Some(status) = child.try_wait()? {
+        if !status.success() {
+            warn!(pid, %status, "validator already exited before shutdown signal");
+        }
         return Ok((status, false));
     }
-    let pid = child.id();
     if !hard_kill {
         send_signal(pid, "-TERM");
         if let Some(status) = wait_for_exit(child, SHUTDOWN_GRACE).await? {

@@ -18,7 +18,7 @@ use redsuite_core::{
 };
 use signature::Signature;
 use tokio::{sync::watch, task::JoinSet, time};
-use tracing::{debug, instrument};
+use tracing::debug;
 
 use crate::ACCOUNT_SPACE;
 
@@ -59,6 +59,20 @@ impl Mode {
             hard_kill: self.hard_kill(),
             ready_timeout: READY_TIMEOUT,
             ..Default::default()
+        }
+    }
+}
+
+struct Phase {
+    name: &'static str,
+    started: time::Instant,
+}
+
+impl Phase {
+    fn start(name: &'static str) -> Self {
+        Self {
+            name,
+            started: time::Instant::now(),
         }
     }
 }
@@ -220,7 +234,7 @@ async fn resolve(api: &Api, records: &mut [Record]) -> Result<()> {
 }
 
 /// Requires each lane's account to contain its latest retained successful write.
-async fn check_state(er: &ErCtx, label: &str, pool: &[Pubkey], records: &[Record]) -> Result<()> {
+async fn check_state(er: &ErCtx, pool: &[Pubkey], records: &[Record]) -> Result<()> {
     let mut expected = vec![None; pool.len()];
     for record in records.iter().filter(|record| record.outcome == Outcome::Confirmed) {
         let id = &mut expected[record.lane];
@@ -233,9 +247,9 @@ async fn check_state(er: &ErCtx, label: &str, pool: &[Pubkey], records: &[Record
         let account = er
             .account(pda)
             .await?
-            .with_context(|| format!("{label}: account missing on the ER"))?;
+            .with_context(|| format!("account {pda} missing on the ER"))?;
         let on_chain = CellHeader::written_id(&account.data)
-            .with_context(|| format!("{label}: account data too short"))?;
+            .with_context(|| format!("account {pda} data too short"))?;
         ensure!(on_chain == expected_id);
     }
     Ok(())
@@ -292,8 +306,7 @@ fn check_exit(mode: Mode, outcome: &RestartOutcome) -> Result<()> {
 
 /// Crosses a checkpoint under load, checks recovery, then checks a second
 /// restart after new progress.
-async fn run_mode(base: &BaseCtx, er: &ErCtx, mode: Mode) -> Result<()> {
-    let label = mode.label();
+async fn run_mode(base: &BaseCtx, er: &ErCtx, mode: Mode, phase: &mut Phase) -> Result<()> {
     let prep_payers = base.funded_payers(LANES, PREP_PAYER_LAMPORTS).await?;
 
     let storage_dir = er.storage_dir().await?;
@@ -309,30 +322,35 @@ async fn run_mode(base: &BaseCtx, er: &ErCtx, mode: Mode) -> Result<()> {
         prep_payers.into_iter().map(|payer| er.sender(Rc::new(payer))).collect();
     let next_id = Rc::new(Cell::new(1u64));
 
-    let lanes = fill(er, &storage_dir, &senders, &pool, next_id.clone(), label).await?;
+    *phase = Phase::start("fill until archived snapshot");
+    let lanes = fill(er, &storage_dir, &senders, &pool, next_id.clone()).await?;
 
+    *phase = Phase::start("first restart");
     lanes.halt();
     let first = er.restart(mode.restart_config()).await?;
     check_exit(mode, &first)?;
+    *phase = Phase::start("drain initial writers");
     let mut records = lanes.drain().await;
     ensure!(records.iter().any(|record| record.outcome == Outcome::Confirmed));
 
+    *phase = Phase::start("verify first recovery");
     let api = er.api().clone();
     // Restart readiness follows ledger recovery; absent submissions were not retained.
     resolve(&api, &mut records).await?;
     settle_after_restart(&api, mode, &mut records).await?;
-    check_state(er, &format!("{label} after first restart"), &pool, &records).await?;
+    check_state(er, &pool, &records).await?;
     debug!(
-        case = label,
+        case = mode.label(),
         slot_before = first.slot_before,
         slot_after = first.slot_after,
         "ledger and state verified after first restart"
     );
 
+    *phase = Phase::start("wait for superblock under resumed load");
     let superblocks_before = superblocks(er).await?;
     let resumed = Lanes::start(api.clone(), &senders, &pool, next_id.clone());
     wait::retry_every(
-        &format!("{label}: the resumed load crossing a superblock boundary"),
+        "resumed load crossing a superblock boundary",
         RESUME_TIMEOUT,
         SUPERBLOCK_POLL,
         async || {
@@ -341,24 +359,21 @@ async fn run_mode(base: &BaseCtx, er: &ErCtx, mode: Mode) -> Result<()> {
         },
     )
     .await?;
+    *phase = Phase::start("drain resumed writers");
     let mut resumed_records = resumed.drain().await;
+    *phase = Phase::start("verify resumed writes");
     resolve(&api, &mut resumed_records).await?;
     ensure!(!resumed_records.is_empty());
     ensure!(resumed_records.iter().all(|record| record.outcome == Outcome::Confirmed));
     records.extend(resumed_records);
-    check_state(er, &format!("{label} after resume"), &pool, &records).await?;
+    check_state(er, &pool, &records).await?;
 
+    *phase = Phase::start("second restart");
     let second = er.restart(mode.restart_config()).await?;
     check_exit(mode, &second)?;
+    *phase = Phase::start("verify second recovery");
     settle_after_restart(&api, mode, &mut records).await?;
-    check_state(
-        er,
-        &format!("{label} after second restart"),
-        &pool,
-        &records,
-    )
-    .await?;
-    Ok(())
+    check_state(er, &pool, &records).await
 }
 
 /// Checks shutdown outcomes, recovered state, and resumed progress in graceful and SIGKILL modes.
@@ -374,31 +389,47 @@ impl Scenario for RestartUnderLoad {
 
     /// Applies mode-specific durability expectations within one overall scenario deadline.
     async fn run(self) -> Result<()> {
-        time::timeout(SCENARIO_TIMEOUT, async {
-            run_mode(&self.base, &self.er, Mode::Graceful).await?;
-            run_mode(&self.base, &self.er, Mode::Sigkill).await
-        })
-        .await
-        .context("restart under load exceeded its 110-second budget")?
+        let deadline = time::Instant::now() + SCENARIO_TIMEOUT;
+        for mode in [Mode::Graceful, Mode::Sigkill] {
+            let mut phase = Phase::start("prepare accounts");
+            let run = run_mode(&self.base, &self.er, mode, &mut phase);
+            time::timeout_at(deadline, run)
+                .await
+                .with_context(|| {
+                    format!(
+                        "restart under load exceeded its {}-second budget",
+                        SCENARIO_TIMEOUT.as_secs()
+                    )
+                })
+                .and_then(|result| result)
+                .with_context(|| {
+                    format!(
+                        "{}: {} (elapsed {:.1?}, ER pid {})",
+                        mode.label(),
+                        phase.name,
+                        phase.started.elapsed(),
+                        self.er.pid(),
+                    )
+                })?;
+        }
+        Ok(())
     }
 }
 
 /// Keeps writers active after enough confirmations and an archived superblock establish real load.
-#[instrument(skip_all, err, fields(mode = label))]
 async fn fill(
     er: &ErCtx,
     storage_dir: &Path,
     senders: &[TxSender],
     pool: &[Pubkey],
     next_id: Rc<Cell<u64>>,
-    label: &str,
 ) -> Result<Lanes> {
     let superblocks_at_boot = superblocks(er).await?;
     let snapshots_at_boot = archived_snapshots(storage_dir)?;
     let lanes = Lanes::start(er.api().clone(), senders, pool, next_id);
     wait::retry_every(
         &format!(
-            "{label}: the fill of {} confirmed transactions and a sealed \
+            "fill of {} confirmed transactions and a sealed \
              superblock with its archived snapshot",
             FILL
         ),
