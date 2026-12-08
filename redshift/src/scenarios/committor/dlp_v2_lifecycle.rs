@@ -64,12 +64,10 @@ impl PrivateErScenario for DlpV2Lifecycle {
                 &[system::transfer(&self.payer.pubkey(), &cell, SURPLUS_LAMPORTS)],
             )
             .await?;
-        let opening_lamports = self
-            .base
-            .account(&cell)
-            .await?
-            .context("cell missing before delegation")?
-            .lamports;
+        let opening_account =
+            self.base.account(&cell).await?.context("cell missing before delegation")?;
+        let opening_lamports = opening_account.lamports;
+        let data_len = opening_account.data.len();
         let surplus_vault = dpi::surplus_vault_pda(&self.cluster);
         let vault_lamports = self
             .base
@@ -84,7 +82,8 @@ impl PrivateErScenario for DlpV2Lifecycle {
                 &[REDSHIFT.delegate_v2(self.payer.pubkey(), id, self.cluster)],
             )
             .await?;
-        print_dlp_cu(&self.base, &["DelegateInline"], &[delegate]).await?;
+        let label = format!("DelegateInline ({data_len} bytes)");
+        print_dlp_cu(&self.base, &[&label], &[delegate]).await?;
 
         let delegated = self.base.account(&cell).await?.context("delegated cell missing")?;
         let state = self
@@ -119,14 +118,16 @@ impl PrivateErScenario for DlpV2Lifecycle {
             .lamports;
 
         let commit = self.commit(cell, 1, false).await?;
-        print_dlp_cu(&self.base, &["CommitFinalize"], &[commit]).await?;
+        let label = format!("CommitFinalize ({data_len} bytes)");
+        print_dlp_cu(&self.base, &[&label], &[commit]).await?;
         ensure!(
             self.base.account(&cell).await?.context("delegated cell missing")?.lamports
                 == base_lamports
         );
 
         let commit = self.commit(cell, 2, true).await?;
-        print_dlp_cu(&self.base, &["CommitFinalize (undelegation)"], &[commit]).await?;
+        let label = format!("CommitFinalize (undelegation, {data_len} bytes)");
+        print_dlp_cu(&self.base, &[&label], &[commit]).await?;
         ensure!(
             self.base
                 .account(&self.validator.pubkey())
@@ -155,7 +156,8 @@ impl PrivateErScenario for DlpV2Lifecycle {
                 )?],
             )
             .await?;
-        print_dlp_cu(&self.base, &["Undelegate"], &[undelegate]).await?;
+        let label = format!("Undelegate ({data_len} bytes)");
+        print_dlp_cu(&self.base, &[&label], &[undelegate]).await?;
 
         let account = self.base.account(&cell).await?.context("undelegated cell missing")?;
         ensure!(account.owner == REDSHIFT.id());
