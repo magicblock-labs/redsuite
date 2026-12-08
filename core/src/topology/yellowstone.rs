@@ -29,7 +29,10 @@ impl Plugin {
         json::to_string(&json::json!({
             "libpath": self.libpath.display().to_string(),
             "log": { "level": "warn" },
-            "grpc": { "listen": [{ "address": address }] },
+            "grpc": {
+                "listen": [{ "address": address }],
+                "replay_stored_slots": 512,
+            },
         }))
         .unwrap_or_default()
     }
