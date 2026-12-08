@@ -90,6 +90,15 @@ impl Program {
         self.delegate_v2_many(payer, &[id], cluster)
     }
 
+    pub fn delegate_v2_staged(
+        self,
+        payer: Pubkey,
+        id: CellId,
+        cluster: Pubkey,
+    ) -> SolanaInstruction {
+        self.delegate_v2_many_staged(payer, &[id], cluster)
+    }
+
     pub fn prepare_delegate_v2(self, payer: Pubkey, id: CellId) -> SolanaInstruction {
         let cell = self.pda(id).0;
         let buffer = sdk::delegation::delegation_buffer_pda(&self.id, &cell);
@@ -111,21 +120,42 @@ impl Program {
         ids: &[CellId],
         cluster: Pubkey,
     ) -> SolanaInstruction {
+        self.delegate_v2_many_with_source(payer, ids, cluster, false)
+    }
+
+    pub fn delegate_v2_many_staged(
+        self,
+        payer: Pubkey,
+        ids: &[CellId],
+        cluster: Pubkey,
+    ) -> SolanaInstruction {
+        self.delegate_v2_many_with_source(payer, ids, cluster, true)
+    }
+
+    fn delegate_v2_many_with_source(
+        self,
+        payer: Pubkey,
+        ids: &[CellId],
+        cluster: Pubkey,
+        staged: bool,
+    ) -> SolanaInstruction {
         let authority = ids.first().expect("at least one cell to delegate").authority;
         assert!(ids.iter().all(|id| id.authority == authority));
 
         let first_cell = self.pda(ids[0]).0;
         let source_buffer = sdk::delegation::delegation_buffer_pda(&self.id, &first_cell);
-        let mut accounts = Vec::with_capacity(9 + 2 * ids.len());
+        let mut accounts = Vec::with_capacity(8 + usize::from(staged) + 2 * ids.len());
         accounts.extend([
             AccountMeta::new(payer, true),
             AccountMeta::new_readonly(self.id, false),
             AccountMeta::new_readonly(cluster, false),
             AccountMeta::new(dpi::legacy::pda::fees_vault_pda(), false),
             AccountMeta::new(dpi::surplus_vault_pda(&cluster), false),
-            AccountMeta::new(source_buffer, false),
-            AccountMeta::new_readonly(system_program::ID, false),
         ]);
+        if staged {
+            accounts.push(AccountMeta::new(source_buffer, false));
+        }
+        accounts.push(AccountMeta::new_readonly(system_program::ID, false));
         for id in ids {
             let cell = self.pda(*id).0;
             accounts.extend([

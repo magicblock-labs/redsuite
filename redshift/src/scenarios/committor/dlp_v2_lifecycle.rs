@@ -84,7 +84,7 @@ impl PrivateErScenario for DlpV2Lifecycle {
                 &[REDSHIFT.delegate_v2(self.payer.pubkey(), id, self.cluster)],
             )
             .await?;
-        print_dlp_cu(&self.base, &["Delegate"], &[delegate]).await?;
+        print_dlp_cu(&self.base, &["DelegateInline"], &[delegate]).await?;
 
         let delegated = self.base.account(&cell).await?.context("delegated cell missing")?;
         let state = self

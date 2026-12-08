@@ -131,20 +131,20 @@ impl PrivateErScenario for DlpV2BatchDelegate {
                     "20-account batch failed for an unexpected reason"
                 );
                 println!(
-                    "Delegate 20 accounts: rejected by the SDK before DLP CPI (invoke_signed allows at most 16 signers)"
+                    "DelegateInline 20 accounts: rejected by the SDK before DLP CPI (invoke_signed allows at most 16 signers)"
                 );
                 continue;
             }
             if let Err(error) = outcome {
                 print_base_logs(
                     &self.base,
-                    &format!("Delegate {count} accounts"),
+                    &format!("DelegateInline {count} accounts"),
                     &[signature],
                 )
                 .await;
                 return Err(error.into());
             }
-            let label = format!("Delegate {count} accounts");
+            let label = format!("DelegateInline {count} accounts");
             print_dlp_cu(&self.base, &[label.as_str()], &[signature]).await?;
 
             let source_buffer =
