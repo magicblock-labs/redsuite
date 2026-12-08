@@ -92,9 +92,7 @@ impl Program {
 
     pub fn prepare_delegate_v2(self, payer: Pubkey, id: CellId) -> SolanaInstruction {
         let cell = self.pda(id).0;
-        let buffer = dpi::legacy::pda::delegate_buffer_pda_from_delegated_account_and_owner_program(
-            &cell, &self.id,
-        );
+        let buffer = sdk::delegation::delegation_buffer_pda(&self.id, &cell);
         self.encode(
             Instruction::PrepareDelegateV2 { id },
             vec![
@@ -116,7 +114,9 @@ impl Program {
         let authority = ids.first().expect("at least one cell to delegate").authority;
         assert!(ids.iter().all(|id| id.authority == authority));
 
-        let mut accounts = Vec::with_capacity(8 + 3 * ids.len());
+        let first_cell = self.pda(ids[0]).0;
+        let source_buffer = sdk::delegation::delegation_buffer_pda(&self.id, &first_cell);
+        let mut accounts = Vec::with_capacity(9 + 2 * ids.len());
         accounts.extend([
             AccountMeta::new(payer, true),
             AccountMeta::new_readonly(self.id, false),
@@ -124,16 +124,12 @@ impl Program {
             AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new(dpi::legacy::pda::fees_vault_pda(), false),
             AccountMeta::new(dpi::surplus_vault_pda(&cluster), false),
+            AccountMeta::new(source_buffer, false),
         ]);
         for id in ids {
             let cell = self.pda(*id).0;
-            let buffer =
-                dpi::legacy::pda::delegate_buffer_pda_from_delegated_account_and_owner_program(
-                    &cell, &self.id,
-                );
             accounts.extend([
                 AccountMeta::new(cell, false),
-                AccountMeta::new(buffer, false),
                 AccountMeta::new(dpi::delegation_state_pda(&cell), false),
             ]);
         }

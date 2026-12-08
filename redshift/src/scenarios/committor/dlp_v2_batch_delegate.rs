@@ -127,11 +127,11 @@ impl PrivateErScenario for DlpV2BatchDelegate {
                 ensure!(
                     transaction_logs(transaction_meta(&transaction)?)
                         .iter()
-                        .any(|log| log.ends_with("failed: Too many signers")),
+                        .any(|log| log.ends_with("failed: invalid program argument")),
                     "20-account batch failed for an unexpected reason"
                 );
                 println!(
-                    "Delegate 20 accounts: rejected before DLP CPI (invoke_signed allows at most 16 signers)"
+                    "Delegate 20 accounts: rejected by the SDK before DLP CPI (invoke_signed allows at most 16 signers)"
                 );
                 continue;
             }
