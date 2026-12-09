@@ -19,12 +19,14 @@ use solana_address_lookup_table_interface::instruction::{
 };
 use transaction::versioned::VersionedTransaction;
 
-use super::v2::{print_base_logs, print_dlp_cu};
+use super::v2::print_base_logs;
 
 const BATCH_SIZES: [usize; 5] = [1, 5, 10, 16, 20];
-const BATCH_PAYLOAD_LEN: usize = 8 * 1024;
+const BATCH_PAYLOAD_SIZES: [BatchPayloadSize; 2] =
+    [BatchPayloadSize::Total(8 * 1024), BatchPayloadSize::PerAccount(128)];
 const COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
 const LOOKUP_TABLE_EXTEND_SIZE: usize = 20;
+const CU_LABEL_WIDTH: usize = 24;
 
 pub struct DlpV2BatchDelegate {
     base: Rc<BaseCtx>,
@@ -37,6 +39,40 @@ struct CommitUpdate {
     account: pubkey::Pubkey,
     payload: Vec<u8>,
     expected_data: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+enum BatchPayloadSize {
+    /// The existing case: divide this total among all accounts in the batch.
+    Total(usize),
+    /// Give every account this much data.
+    PerAccount(usize),
+}
+
+impl BatchPayloadSize {
+    fn account_len(self, count: usize, index: usize) -> usize {
+        match self {
+            Self::Total(total) => total / count + usize::from(index < total % count),
+            Self::PerAccount(len) => len,
+        }
+    }
+
+    fn description(self, count: usize) -> String {
+        match self {
+            Self::Total(total) => format!("{total} bytes total"),
+            Self::PerAccount(len) => {
+                format!("{len} bytes/account ({} bytes total)", len * count)
+            }
+        }
+    }
+}
+
+struct DelegationBatch {
+    count: usize,
+    payload_size: BatchPayloadSize,
+    payload_case: usize,
+    ids: Vec<CellId>,
+    instruction: Instruction,
 }
 
 impl PrivateErScenario for DlpV2BatchDelegate {
@@ -73,72 +109,88 @@ impl PrivateErScenario for DlpV2BatchDelegate {
 
     async fn run(self) -> Result<()> {
         let mut next_index = 0_u64;
-        let mut batches = Vec::with_capacity(BATCH_SIZES.len());
-        for count in BATCH_SIZES {
-            let ids: Vec<_> = (next_index..next_index + count as u64)
-                .map(|index| CellId::new(self.payer.pubkey(), index))
-                .collect();
-            next_index += count as u64;
+        let mut batches = Vec::with_capacity(BATCH_SIZES.len() * BATCH_PAYLOAD_SIZES.len());
+        for (payload_case, payload_size) in BATCH_PAYLOAD_SIZES.into_iter().enumerate() {
+            for count in BATCH_SIZES {
+                let ids: Vec<_> = (next_index..next_index + count as u64)
+                    .map(|index| CellId::new(self.payer.pubkey(), index))
+                    .collect();
+                next_index += count as u64;
 
-            let base_space = BATCH_PAYLOAD_LEN / count;
-            let extra_bytes = BATCH_PAYLOAD_LEN % count;
-            for (index, id) in ids.iter().enumerate() {
-                let space = base_space + usize::from(index < extra_bytes);
-                ensure!(space >= CellHeader::SIZE);
-                let (create, _) = REDSHIFT.create(self.payer.pubkey(), *id, space as u32);
-                self.base.submit_and_confirm(&self.payer, &[create]).await?;
+                for (index, id) in ids.iter().enumerate() {
+                    let space = payload_size.account_len(count, index);
+                    ensure!(space >= CellHeader::SIZE);
+                    let (create, _) = REDSHIFT.create(self.payer.pubkey(), *id, space as u32);
+                    self.base.submit_and_confirm(&self.payer, &[create]).await?;
+                }
+                batches.push(DelegationBatch {
+                    count,
+                    payload_size,
+                    payload_case,
+                    ids: ids.clone(),
+                    instruction: REDSHIFT.delegate_v2_many(self.payer.pubkey(), &ids, self.cluster),
+                });
             }
-            batches.push((
-                count,
-                BATCH_PAYLOAD_LEN,
-                ids.clone(),
-                REDSHIFT.delegate_v2_many(self.payer.pubkey(), &ids, self.cluster),
-            ));
         }
 
-        let mut addresses = batches
-            .iter()
-            .flat_map(|(_, _, _, instruction)| &instruction.accounts)
-            .filter(|meta| !meta.is_signer)
-            .map(|meta| meta.pubkey)
-            .collect::<BTreeSet<_>>();
-        for (count, _, ids, _) in &batches {
-            addresses.extend(ids.iter().map(|id| {
-                dpi::payload_buffer_pda(&self.validator.pubkey(), &REDSHIFT.pda(*id).0.to_bytes())
-            }));
-            addresses.insert(dpi::payload_buffer_pda(
-                &self.validator.pubkey(),
-                &batch_buffer_id(*count),
-            ));
+        let mut lookup_tables = Vec::with_capacity(BATCH_PAYLOAD_SIZES.len());
+        for payload_case in 0..BATCH_PAYLOAD_SIZES.len() {
+            let mut addresses = batches
+                .iter()
+                .filter(|batch| batch.payload_case == payload_case)
+                .flat_map(|batch| &batch.instruction.accounts)
+                .filter(|meta| !meta.is_signer)
+                .map(|meta| meta.pubkey)
+                .collect::<BTreeSet<_>>();
+            for batch in batches.iter().filter(|batch| batch.payload_case == payload_case) {
+                addresses.extend(batch.ids.iter().map(|id| {
+                    dpi::payload_buffer_pda(
+                        &self.validator.pubkey(),
+                        &REDSHIFT.pda(*id).0.to_bytes(),
+                    )
+                }));
+                addresses.insert(dpi::payload_buffer_pda(
+                    &self.validator.pubkey(),
+                    &batch_buffer_id(batch.count, batch.payload_case),
+                ));
+            }
+            let addresses = addresses.into_iter().collect::<Vec<_>>();
+            let recent_slot = self.base.api().get_slot().await?;
+            let (create, lookup_table) =
+                create_lookup_table(self.payer.pubkey(), self.payer.pubkey(), recent_slot);
+            self.base.submit_and_confirm(&self.payer, &[create]).await?;
+            for chunk in addresses.chunks(LOOKUP_TABLE_EXTEND_SIZE) {
+                self.base
+                    .submit_and_confirm(
+                        &self.payer,
+                        &[extend_lookup_table(
+                            lookup_table,
+                            self.payer.pubkey(),
+                            Some(self.payer.pubkey()),
+                            chunk.to_vec(),
+                        )],
+                    )
+                    .await?;
+            }
+            let extended_slot = self.base.api().get_slot().await?;
+            self.base.api().await_slot(extended_slot + 1).await?;
+            lookup_tables.push(AddressLookupTableAccount { key: lookup_table, addresses });
         }
-        let addresses = addresses.into_iter().collect::<Vec<_>>();
-        let recent_slot = self.base.api().get_slot().await?;
-        let (create, lookup_table) =
-            create_lookup_table(self.payer.pubkey(), self.payer.pubkey(), recent_slot);
-        self.base.submit_and_confirm(&self.payer, &[create]).await?;
-        for chunk in addresses.chunks(LOOKUP_TABLE_EXTEND_SIZE) {
-            self.base
-                .submit_and_confirm(
-                    &self.payer,
-                    &[extend_lookup_table(
-                        lookup_table,
-                        self.payer.pubkey(),
-                        Some(self.payer.pubkey()),
-                        chunk.to_vec(),
-                    )],
-                )
-                .await?;
-        }
-        let extended_slot = self.base.api().get_slot().await?;
-        self.base.api().await_slot(extended_slot + 1).await?;
-        let lookup_table = AddressLookupTableAccount { key: lookup_table, addresses };
 
-        for (count, payload_len, ids, instruction) in batches {
-            let instructions = [compute_unit_limit(), instruction];
+        for batch in batches {
+            let count = batch.count;
+            let description = batch.payload_size.description(count);
+            eprintln!(
+                "{count} {}: {description}",
+                if count == 1 { "account" } else { "accounts" }
+            );
+            let lookup_table = &lookup_tables[batch.payload_case];
+
+            let instructions = [compute_unit_limit(), batch.instruction];
             let message = v0::Message::try_compile(
                 &self.payer.pubkey(),
                 &instructions,
-                std::slice::from_ref(&lookup_table),
+                std::slice::from_ref(lookup_table),
                 self.base.api().get_latest_blockhash().await?,
             )?;
             let transaction =
@@ -155,26 +207,29 @@ impl PrivateErScenario for DlpV2BatchDelegate {
                         .any(|log| log.ends_with("failed: invalid program argument")),
                     "20-account batch failed for an unexpected reason"
                 );
-                println!(
-                    "DelegateInline 20 accounts ({payload_len} bytes): rejected by the SDK before DLP CPI (invoke_signed allows at most 16 signers)"
+                eprintln!(
+                    "  {:<CU_LABEL_WIDTH$} rejected before DLP CPI (invoke_signed allows at most 16 signers)",
+                    "DelegateInline"
                 );
+                eprintln!();
                 continue;
             }
             if let Err(error) = outcome {
                 print_base_logs(
                     &self.base,
-                    &format!("DelegateInline {count} accounts ({payload_len} bytes)"),
+                    &format!("DelegateInline {count} accounts ({description})"),
                     &[signature],
                 )
                 .await;
                 return Err(error.into());
             }
-            let label = format!("DelegateInline {count} accounts ({payload_len} bytes)");
-            print_dlp_cu(&self.base, &[label.as_str()], &[signature]).await?;
+            self.print_batch_cu("DelegateInline", signature, 1, count).await?;
 
-            let source_buffer =
-                sdk::delegation::delegation_buffer_pda(&REDSHIFT.id(), &REDSHIFT.pda(ids[0]).0);
-            for id in &ids {
+            let source_buffer = sdk::delegation::delegation_buffer_pda(
+                &REDSHIFT.id(),
+                &REDSHIFT.pda(batch.ids[0]).0,
+            );
+            for id in &batch.ids {
                 let cell = REDSHIFT.pda(*id).0;
                 let account =
                     self.base.account(&cell).await?.context("delegated account missing")?;
@@ -193,7 +248,9 @@ impl PrivateErScenario for DlpV2BatchDelegate {
                 "source buffer was not closed"
             );
 
-            self.compare_commits(count, &ids, &lookup_table).await?;
+            self.compare_commits(count, batch.payload_case, &batch.ids, lookup_table)
+                .await?;
+            eprintln!();
         }
         Ok(())
     }
@@ -203,6 +260,7 @@ impl DlpV2BatchDelegate {
     async fn compare_commits(
         &self,
         count: usize,
+        payload_case: usize,
         ids: &[CellId],
         lookup_table: &AddressLookupTableAccount,
     ) -> Result<()> {
@@ -230,7 +288,7 @@ impl DlpV2BatchDelegate {
                 lookup_table,
             )
             .await?;
-        self.print_commit_cu(&format!("CommitInline × {count}"), signature, count, count)
+        self.print_batch_cu(&format!("CommitInline × {count}"), signature, count, count)
             .await?;
         self.assert_updates(&updates).await?;
 
@@ -247,13 +305,7 @@ impl DlpV2BatchDelegate {
                 lookup_table,
             )
             .await?;
-        self.print_commit_cu(
-            &format!("CommitManyInline {count} accounts"),
-            signature,
-            1,
-            count,
-        )
-        .await?;
+        self.print_batch_cu("CommitManyInline", signature, 1, count).await?;
         self.assert_updates(&updates).await?;
 
         let updates = self.commit_updates(ids, 3).await?;
@@ -284,13 +336,13 @@ impl DlpV2BatchDelegate {
                 lookup_table,
             )
             .await?;
-        self.print_commit_cu(&format!("CommitStaged × {count}"), signature, count, count)
+        self.print_batch_cu(&format!("CommitStaged × {count}"), signature, count, count)
             .await?;
         self.assert_updates(&updates).await?;
 
         let updates = self.commit_updates(ids, 4).await?;
         let entries = commit_many_entries(&updates, 4);
-        let buffer_id = batch_buffer_id(count);
+        let buffer_id = batch_buffer_id(count, payload_case);
         let payload_buffer = dpi::payload_buffer_pda(&self.validator.pubkey(), &buffer_id);
         let commit = dpi::instruction::commit_many_staged(
             self.validator.pubkey(),
@@ -307,13 +359,7 @@ impl DlpV2BatchDelegate {
                 lookup_table,
             )
             .await?;
-        self.print_commit_cu(
-            &format!("CommitManyStaged {count} accounts"),
-            signature,
-            1,
-            count,
-        )
-        .await?;
+        self.print_batch_cu("CommitManyStaged", signature, 1, count).await?;
         self.assert_updates(&updates).await
     }
 
@@ -402,7 +448,7 @@ impl DlpV2BatchDelegate {
         Ok(signature)
     }
 
-    async fn print_commit_cu(
+    async fn print_batch_cu(
         &self,
         label: &str,
         signature: signature::Signature,
@@ -426,7 +472,7 @@ impl DlpV2BatchDelegate {
         );
         let total = consumed.iter().sum::<u64>();
         eprintln!(
-            "{label}: {total} CU total ({} CU/account)",
+            "  {label:<CU_LABEL_WIDTH$} {total:>6} CU total  {:>5} CU/account",
             total / account_count as u64
         );
         Ok(())
@@ -449,10 +495,11 @@ fn commit_many_entries<'a>(
         .collect()
 }
 
-fn batch_buffer_id(count: usize) -> [u8; 32] {
+fn batch_buffer_id(count: usize, payload_case: usize) -> [u8; 32] {
     let mut buffer_id = [0; 32];
     buffer_id[..12].copy_from_slice(b"commit-many\0");
     buffer_id[12..20].copy_from_slice(&(count as u64).to_le_bytes());
+    buffer_id[20..28].copy_from_slice(&(payload_case as u64).to_le_bytes());
     buffer_id
 }
 
