@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    rc::Rc,
+};
 
 use anyhow::{ensure, Context};
 use delegation_program_interface::{self as dpi, DelegationState};
@@ -64,7 +67,7 @@ impl Scenario for DlpV2LargeDirectLifecycle {
         .await?;
 
         let same_size = fixture.write(cell, 1).await?;
-        let (same_size_instructions, same_size_count) = settle_and_report(
+        let (same_size_instructions, same_size_count, same_capacity) = settle_and_report(
             &fixture,
             cell,
             1,
@@ -83,9 +86,10 @@ impl Scenario for DlpV2LargeDirectLifecycle {
         )
         .await?;
         ensure_buffered_commit(&same_size_instructions)?;
+        let same_capacity = same_capacity.context("payload buffer missing after commit")?;
 
         let grown = resize_and_write(&fixture, cell, GROWN_LEN, 2).await?;
-        let (grown_instructions, grown_count) = settle_and_report(
+        let (grown_instructions, grown_count, grown_capacity) = settle_and_report(
             &fixture,
             cell,
             2,
@@ -111,9 +115,11 @@ impl Scenario for DlpV2LargeDirectLifecycle {
                 >= 2,
             "growth larger than 10 KiB did not use multiple resize steps"
         );
+        let grown_capacity = grown_capacity.context("grown payload buffer missing")?;
+        ensure!(grown_capacity >= same_capacity);
 
         let shrunk = resize_and_write(&fixture, cell, SHRUNK_LEN, 3).await?;
-        let (shrink_instructions, shrink_count) = settle_and_report(
+        let (shrink_instructions, shrink_count, shrink_capacity) = settle_and_report(
             &fixture,
             cell,
             3,
@@ -137,9 +143,10 @@ impl Scenario for DlpV2LargeDirectLifecycle {
                 .any(|data| data.starts_with(&dpi::Instruction::ResizeDelegatedAccount.to_vec())),
             "shrinking did not resize the base account"
         );
+        ensure!(shrink_capacity == Some(grown_capacity));
 
         let final_state = fixture.write(cell, 4).await?;
-        let (undelegate_instructions, undelegate_count) = settle_and_report(
+        let (undelegate_instructions, undelegate_count, final_capacity) = settle_and_report(
             &fixture,
             cell,
             4,
@@ -164,6 +171,7 @@ impl Scenario for DlpV2LargeDirectLifecycle {
                 == initial_vault_lamports
         );
         ensure_buffered_commit(&undelegate_instructions)?;
+        ensure!(final_capacity.is_none());
         let total = same_size_count + grown_count + shrink_count + undelegate_count;
         println!("Settlement total: {total} confirmed DLP instructions");
         Ok(())
@@ -182,7 +190,7 @@ async fn resize_and_write(
     while current_len != target_len {
         current_len = if current_len < target_len {
             current_len
-                .saturating_add(dpi::StateBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE as u32)
+                .saturating_add(dpi::PayloadBuffer::MAX_ACCOUNT_DATA_GROWTH_PER_WRITE as u32)
                 .min(target_len)
         } else {
             target_len
@@ -206,7 +214,14 @@ async fn settle_and_report(
     mode: SettlementMode,
     previous_len: usize,
     data: &[u8],
-) -> Result<(Vec<Vec<u8>>, usize)> {
+) -> Result<(Vec<Vec<u8>>, usize, Option<usize>)> {
+    let buffer = dpi::payload_buffer_pda(&fixture.er.identity(), &cell.to_bytes());
+    let api = fixture.base.api();
+    let existing_signatures = api
+        .get_signatures_for_address(&buffer, 1_000)
+        .await?
+        .into_iter()
+        .collect::<HashSet<_>>();
     let receipt = fixture.settle(u64::from(sequence), &[cell], mode).await?;
     let (phase, owner) = match mode {
         SettlementMode::Commit => ("Commit", dpi::id()),
@@ -216,16 +231,37 @@ async fn settle_and_report(
     let receipt_ixs = fixture.dlp_instructions(&receipt.base_signatures).await?;
 
     // Include buffer uploads and cleanup that the settlement receipt does not list.
-    let buffer = dpi::state_buffer_pda(&cell, sequence, &fixture.er.identity());
-    let api = fixture.base.api();
-    api.await_accounts(&[buffer], "v2 buffer cleanup", |accounts| {
-        ensure!(accounts[0].is_none(), "StateBuffer was not closed");
+    let undelegate = matches!(mode, SettlementMode::Undelegate);
+    api.await_accounts(&[buffer], "v2 payload buffer lifecycle", |accounts| {
+        ensure!(
+            accounts[0].is_none() == undelegate,
+            if undelegate {
+                "PayloadBuffer was not closed after undelegation"
+            } else {
+                "PayloadBuffer was closed after an ordinary commit"
+            }
+        );
         Ok(())
     })
     .await?;
     let mut buffer_signatures = api.get_signatures_for_address(&buffer, 1_000).await?;
-    buffer_signatures.retain(|sig| !receipt.base_signatures.contains(sig));
+    buffer_signatures
+        .retain(|sig| !existing_signatures.contains(sig) && !receipt.base_signatures.contains(sig));
     let buffer_ixs = fixture.dlp_instructions(&buffer_signatures).await?;
+
+    let buffer_capacity = fixture
+        .base
+        .account(&buffer)
+        .await?
+        .map(|account| -> Result<usize> {
+            let state = dpi::PayloadBuffer::decode(&account.data)?;
+            ensure!(state.generation() == u64::from(sequence));
+            ensure!(*state.authority() == fixture.er.identity());
+            ensure!(*state.buffer_id() == cell.to_bytes());
+            ensure!(state.finalized());
+            Ok(state.payload().capacity())
+        })
+        .transpose()?;
 
     let mut counts = BTreeMap::<_, usize>::new();
     for ix in receipt_ixs.iter().chain(&buffer_ixs) {
@@ -245,7 +281,7 @@ async fn settle_and_report(
     for (name, count) in counts {
         println!("  {name} x {count}");
     }
-    Ok((receipt_ixs, total))
+    Ok((receipt_ixs, total, buffer_capacity))
 }
 
 async fn verify_committed_state(
