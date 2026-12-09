@@ -95,7 +95,7 @@ impl Scenario for DlpV2BufferedSettlement {
                 ensure!(fixture.commit_id(&cell).await? == 1);
             }
 
-            let buffer = dpi::payload_buffer_pda(&fixture.er.identity(), &cell);
+            let buffer = dpi::payload_buffer_pda(&fixture.er.identity(), &cell.to_bytes());
             fixture
                 .base
                 .api()

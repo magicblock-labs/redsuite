@@ -17,6 +17,9 @@ members = [
     "cli",
 ]
 
+[patch.crates-io]
+wheels = { git = "https://github.com/magicblock-labs/magicblock-wheels", branch = "feat/fixed-layout-vector-header-widths" }
+
 [workspace.package]
 version = "3.7.2"
 edition = "2021"

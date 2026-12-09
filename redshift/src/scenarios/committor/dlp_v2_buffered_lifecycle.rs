@@ -125,7 +125,7 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
         let write_label = format!("WriteBuffer ({data_len} bytes)");
         let commit_label = format!("CommitStaged ({data_len} bytes)");
         print_dlp_cu(&self.base, &[&write_label, &commit_label], &signatures).await?;
-        let payload_buffer = dpi::payload_buffer_pda(&self.validator.pubkey(), &cell);
+        let payload_buffer = dpi::payload_buffer_pda(&self.validator.pubkey(), &cell.to_bytes());
         let buffer_data_len = self
             .base
             .account(&payload_buffer)
@@ -190,7 +190,7 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
                 &[&self.validator],
                 &[dpi::instruction::close_buffer(
                     self.validator.pubkey(),
-                    cell,
+                    cell.to_bytes(),
                     self.payer.pubkey(),
                 )?],
             )
@@ -232,7 +232,7 @@ impl DlpV2BufferedLifecycle {
                     self.payer.pubkey(),
                     self.validator.pubkey(),
                     WriteBufferArgs {
-                        buffer_id: cell,
+                        buffer_id: cell.to_bytes(),
                         generation: u64::from(commit_seq),
                         total_len,
                         offset: 0,
@@ -250,7 +250,7 @@ impl DlpV2BufferedLifecycle {
                     self.validator.pubkey(),
                     self.cluster,
                     cell,
-                    dpi::payload_buffer_pda(&self.validator.pubkey(), &cell),
+                    dpi::payload_buffer_pda(&self.validator.pubkey(), &cell.to_bytes()),
                     CommitStagedArgs {
                         commit_seq,
                         payload_generation: u64::from(commit_seq),

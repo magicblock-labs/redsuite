@@ -215,7 +215,7 @@ async fn settle_and_report(
     previous_len: usize,
     data: &[u8],
 ) -> Result<(Vec<Vec<u8>>, usize, Option<usize>)> {
-    let buffer = dpi::payload_buffer_pda(&fixture.er.identity(), &cell);
+    let buffer = dpi::payload_buffer_pda(&fixture.er.identity(), &cell.to_bytes());
     let api = fixture.base.api();
     let existing_signatures = api
         .get_signatures_for_address(&buffer, 1_000)
@@ -257,7 +257,7 @@ async fn settle_and_report(
             let state = dpi::PayloadBuffer::decode(&account.data)?;
             ensure!(state.generation() == u64::from(sequence));
             ensure!(*state.authority() == fixture.er.identity());
-            ensure!(*state.buffer_id() == cell);
+            ensure!(*state.buffer_id() == cell.to_bytes());
             ensure!(state.finalized());
             Ok(state.payload().capacity())
         })
