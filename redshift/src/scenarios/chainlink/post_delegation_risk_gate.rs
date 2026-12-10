@@ -1,26 +1,29 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::Notify,
     task::{self, JoinHandle},
+    time::{self, Instant},
 };
 
 use anyhow::{ensure, Context};
 use keypair::Keypair;
 use pubkey::Pubkey;
 use redsuite_core::{
-    api::transaction_meta,
-    dlp, topology,
+    api::{transaction_logs, transaction_meta},
+    dlp, receipt, topology,
     topology::{ErOptions, PrivateEr},
+    transport::NETWORK_TIMEOUT,
     wait, BaseCtx, ChainCtx, PrivateErScenario, Result,
 };
 use sdk::spl::{
     builders::{InitializeGlobalVaultBuilder, SetupAndDelegateShuttleEphemeralAtaWithMergeBuilder},
-    find_rent_pda, find_shuttle_ata, find_shuttle_ephemeral_ata,
+    find_rent_pda, find_shuttle_ata, find_shuttle_ephemeral_ata, find_shuttle_wallet_ata,
 };
 use signature::Signature;
 use signer::Signer;
+use solana_transaction_status_client_types::option_serializer::OptionSerializer;
 use url::Url;
 
 use super::spl;
@@ -95,9 +98,21 @@ impl RiskService {
     }
 
     async fn respond(&self, mut stream: TcpStream) {
-        let mut buffer = [0u8; 4096];
-        let read = stream.read(&mut buffer).await.unwrap_or(0);
-        let request = String::from_utf8_lossy(&buffer[..read]);
+        let mut reader = BufReader::new((&mut stream).take(4096));
+        let mut request = String::new();
+        if !matches!(reader.read_line(&mut request).await, Ok(read) if read != 0) {
+            return;
+        }
+        // A single TCP read need not contain even the complete request line.
+        let mut header = String::new();
+        loop {
+            header.clear();
+            match reader.read_line(&mut header).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) if header == "\r\n" => break,
+                Ok(_) => {}
+            }
+        }
         let body = self.body(&request);
         let status = if request.starts_with("GET /risk?") { "200 OK" } else { "404 Not Found" };
         let response = format!(
@@ -204,6 +219,8 @@ impl PostDelegationRiskGate {
         let (shuttle_ephemeral_ata, _) =
             find_shuttle_ephemeral_ata(&owner_pk, &mint.pubkey(), SHUTTLE_ID);
         let (shuttle_ata, _) = find_shuttle_ata(&shuttle_ephemeral_ata, &mint.pubkey());
+        let projected = find_shuttle_wallet_ata(&mint.pubkey(), &shuttle_ephemeral_ata);
+        let shuttle_accounts = [projected, shuttle_ata];
         let record = dlp::delegation_record_pda(&shuttle_ata);
 
         // 1. Create mint, source ATA, destination ATA, and mint tokens
@@ -233,8 +250,13 @@ impl PostDelegationRiskGate {
         let fees_vault = dlp::validator_fees_vault_pda(&er_identity);
         ensure!(self.base.account(&fees_vault).await?.is_some());
 
-        let _ = self.private.ctx().account(&source_ata).await;
-        let _ = self.private.ctx().account(&destination_ata).await;
+        for (address, balance) in [(source_ata, SHUTTLE_AMOUNT), (destination_ata, 0)] {
+            let observed = spl::token_balance(self.private.ctx(), &address).await?;
+            ensure!(
+                observed == Some(balance),
+                "ER setup ATA {address}: expected {balance}, got {observed:?}"
+            );
+        }
 
         // 4. Delegate shuttle ATA with post-delegation merge instruction
         let shuttle_ix = SetupAndDelegateShuttleEphemeralAtaWithMergeBuilder {
@@ -250,7 +272,11 @@ impl PostDelegationRiskGate {
         .instruction();
         let signature =
             self.base.submit_and_confirm_with(&fee_payer, &[&owner], &[shuttle_ix]).await?;
-        self.check_delegation_created(&signature, &record).await?;
+        let created = self.confirmed_balances(&signature, &record).await?;
+        ensure!(
+            created.is_some_and(|(before, after)| before == 0 && after > 0),
+            "shuttle setup {signature} did not create delegation record {record}: {created:?}"
+        );
 
         // 5. Wait for the risk server query
         wait::on_change(
@@ -263,83 +289,152 @@ impl PostDelegationRiskGate {
 
         // The gate controls attempts. An allowed action can still fail in the
         // deployed token program; only a successful action must move the tokens.
-        if expect_allowed {
-            let attempt = wait::retry("low-risk merge attempted", MERGE_TIMEOUT, async || {
-                self.merge_attempt(&shuttle_ata, &destination_ata)
+        let expected_balance = if expect_allowed {
+            let merged = wait::retry("low-risk merge attempted", MERGE_TIMEOUT, async || {
+                self.merge_attempt(shuttle_accounts, &destination_ata)
                     .await?
                     .context("merge attempt missing")
             })
             .await?;
-            if attempt.is_none() {
-                self.private
-                    .ctx()
-                    .api()
-                    .await_accounts(&[destination_ata], "low-risk merge settles", |accounts| {
-                        let account = accounts[0].as_ref().context("destination ATA missing")?;
-                        ensure!(spl::account_balance(account) == Some(SHUTTLE_AMOUNT));
-                        Ok(())
-                    })
-                    .await?;
-                return Ok(());
+            if merged {
+                SHUTTLE_AMOUNT
+            } else {
+                0
             }
         } else {
-            self.base
-                .api()
-                .await_query("high-risk shuttle undelegates", async || {
-                    let exists = self.base.account(&record).await?.is_some();
-                    Ok(wait::when(!exists, exists))
-                })
-                .await?;
-            ensure!(self.merge_attempt(&shuttle_ata, &destination_ata).await?.is_none());
-        }
-        ensure!(self.er_token_amount(&destination_ata).await? == 0);
-        Ok(())
-    }
-
-    /// Finds an ER transaction referencing both the shuttle and destination.
-    /// `None` means no attempt; `Some(None)` success; `Some(Some(error))` execution failure.
-    async fn merge_attempt(
-        &self,
-        shuttle_ata: &Pubkey,
-        destination_ata: &Pubkey,
-    ) -> Result<Option<Option<String>>> {
-        let shuttle_signatures =
-            self.private.ctx().api().get_signatures_for_address(shuttle_ata, 10).await?;
-        let destination_signatures =
-            self.private.ctx().api().get_signatures_for_address(destination_ata, 10).await?;
-        let Some(shared) = shuttle_signatures
-            .iter()
-            .find(|signature| destination_signatures.contains(signature))
-        else {
-            return Ok(None);
+            self.check_rescue(shuttle_ata, projected, record).await?;
+            ensure!(
+                self.merge_attempt(shuttle_accounts, &destination_ata).await?.is_none(),
+                "high-risk shuttle {shuttle_ata} attempted the merge"
+            );
+            0
         };
-        let tx = self.private.ctx().api().await_transaction(shared).await?;
-        Ok(Some(
-            transaction_meta(&tx)?.err.as_ref().map(|err| format!("{err:?}")),
-        ))
-    }
-
-    async fn er_token_amount(&self, ata: &Pubkey) -> Result<u64> {
-        Ok(spl::token_balance(self.private.ctx(), ata).await?.unwrap_or(0))
-    }
-
-    async fn check_delegation_created(&self, signature: &Signature, record: &Pubkey) -> Result<()> {
-        // Rescue can close the record before a live account read observes it.
-        let tx = self.base.api().await_transaction(signature).await?;
-        let decoded = tx.transaction.transaction.decode().context("decoding shuttle setup")?;
-        let index = decoded
-            .message
-            .static_account_keys()
-            .iter()
-            .position(|key| key == record)
-            .context("delegation record missing from shuttle setup")?;
-        let meta = transaction_meta(&tx)?;
+        let actual = spl::token_balance(self.private.ctx(), &destination_ata).await?;
         ensure!(
-            meta.err.is_none()
-                && meta.pre_balances.get(index) == Some(&0)
-                && meta.post_balances.get(index).is_some_and(|balance| *balance > 0),
-            "shuttle setup {signature} did not create delegation record {record}"
+            actual == Some(expected_balance),
+            "destination ATA {destination_ata}: expected {expected_balance}, got {actual:?}"
         );
         Ok(())
+    }
+
+    /// Returns the result of a visible merge attempt, if one exists.
+    async fn merge_attempt(
+        &self,
+        shuttle_accounts: [Pubkey; 2],
+        destination: &Pubkey,
+    ) -> Result<Option<bool>> {
+        let api = self.private.ctx().api();
+        let destination_signatures = api.get_signatures_for_address(destination, 10).await?;
+        for shuttle in shuttle_accounts {
+            let signatures = api.get_signatures_for_address(&shuttle, 10).await?;
+            if let Some(shared) = signatures.iter().find(|sig| destination_signatures.contains(sig))
+            {
+                let tx = api.await_transaction(shared).await?;
+                return Ok(Some(transaction_meta(&tx)?.err.is_none()));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn check_rescue(&self, shuttle: Pubkey, projected: Pubkey, record: Pubkey) -> Result<()> {
+        let api = self.private.ctx().api().clone();
+        let deadline = Instant::now() + NETWORK_TIMEOUT;
+        // The rescue can materialize the raw shuttle or its wallet ATA
+        // projection. Read committed history so missing a notification cannot
+        // hide a schedule that has already completed.
+        let (schedule, target) = time::timeout_at(
+            deadline,
+            wait::retry("high-risk rescue scheduling", NETWORK_TIMEOUT, async || {
+                for key in [projected, shuttle] {
+                    for signature in api.get_signatures_for_address(&key, 10).await? {
+                        let Some(tx) = api.get_transaction(&signature).await? else { continue };
+                        let meta = transaction_meta(&tx)?;
+                        if meta.err.is_some() {
+                            continue;
+                        }
+                        if let Some(target) =
+                            receipt::receipt_target_in_logs(transaction_logs(meta))
+                        {
+                            return Ok((signature, target.after_slot(tx.slot)));
+                        }
+                    }
+                }
+                anyhow::bail!("no successful rescue scheduling transaction for shuttle {shuttle}")
+            }),
+        )
+        .await
+        .with_context(|| {
+            format!("high-risk shuttle {shuttle}: rescue was not observed in ER history")
+        })??;
+        let receipt = time::timeout_at(deadline, receipt::fetch_receipt_for_target(&api, target))
+            .await
+            .with_context(|| {
+                format!("high-risk shuttle {shuttle}: no settlement receipt for rescue {schedule}")
+            })?
+            .with_context(|| format!("reading settlement receipt for rescue {schedule}"))?;
+        receipt.check_success("high-risk rescue")?;
+        ensure!(
+            receipt.requested_undelegation,
+            "rescue {schedule} receipt {} did not request undelegation",
+            receipt.signature
+        );
+
+        // The Base transaction is the closure witness. Reading the account
+        // after a slot notification cannot prove which transaction closed it.
+        for signature in &receipt.base_signatures {
+            let balances = time::timeout_at(deadline, self.confirmed_balances(signature, &record))
+                .await
+                .with_context(|| format!("waiting for Base rescue transaction {signature}"))??;
+            if balances.is_some_and(|(before, after)| before > 0 && after == 0) {
+                return Ok(());
+            }
+        }
+        anyhow::bail!(
+            "rescue {schedule} settled as {:?} but did not close delegation record {record}",
+            receipt.base_signatures
+        )
+    }
+
+    /// Looks up the record's balances in a confirmed Base transaction, even
+    /// when it was loaded from an address lookup table.
+    async fn confirmed_balances(
+        &self,
+        signature: &Signature,
+        record: &Pubkey,
+    ) -> Result<Option<(u64, u64)>> {
+        let tx = self.base.api().await_transaction(signature).await?;
+        let decoded = tx
+            .transaction
+            .transaction
+            .decode()
+            .with_context(|| format!("decoding Base transaction {signature}"))?;
+        let meta = transaction_meta(&tx)?;
+        ensure!(
+            meta.err.is_none(),
+            "Base transaction {signature} failed: {:?}",
+            meta.err
+        );
+        let keys = decoded.message.static_account_keys();
+        let index = keys.iter().position(|key| key == record).or_else(|| {
+            let OptionSerializer::Some(loaded) = &meta.loaded_addresses else {
+                return None;
+            };
+            let record = record.to_string();
+            loaded
+                .writable
+                .iter()
+                .chain(&loaded.readonly)
+                .position(|key| key == &record)
+                .map(|index| keys.len() + index)
+        });
+        index
+            .map(|index| {
+                let before =
+                    meta.pre_balances.get(index).context("missing pre-transaction balance")?;
+                let after =
+                    meta.post_balances.get(index).context("missing post-transaction balance")?;
+                Ok((*before, *after))
+            })
+            .transpose()
     }
 }
