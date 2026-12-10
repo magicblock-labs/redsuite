@@ -30,7 +30,7 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
 const BLOCKED_TRANSACTIONS: &str = "engine_processor_blocked_transactions";
 const BUSY_EXECUTORS: &str = "engine_processor_busy_executors";
 const PENDING_TRANSACTIONS: &str = "engine_ledger_pending_transactions";
-const ORDERING_DEPENDENCIES: &str = "engine_processor_ordering_dependencies";
+const ORDERING_DEPENDENCIES: &str = "engine_processor_ordering_dependencies_total";
 
 const MIX_PERIOD: u64 = 20;
 const HASH_COMPUTE_SLOTS: u64 = 2;
@@ -436,12 +436,12 @@ impl Executed {
             );
         report.measurements.extend(observations.measurements);
         for op in ["snapshot", "checksum"] {
-            let metric = format!("engine_accountsdb_operation_duration_micros{{op=\"{op}\"}}");
+            let metric = format!("engine_accountsdb_operation_duration_seconds{{op=\"{op}\"}}");
             if let Some(value) = delta.histogram_avg(&metric) {
                 report.measurements.push(redsuite_core::report::Measurement {
                     label: format!("accountsdb {op} mean us"),
                     unit: Unit::Micros,
-                    value: redsuite_core::report::MeasureValue::Scalar(value),
+                    value: redsuite_core::report::MeasureValue::Scalar(value * 1_000_000.0),
                 });
             }
         }

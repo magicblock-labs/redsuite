@@ -225,7 +225,7 @@ impl CheckpointRecovery {
             .er
             .scrape_metrics()
             .await?
-            .get("engine_ledger_superblocks")
+            .get("engine_ledger_active_superblock_id")
             .context("missing ledger head metric")? as u64)
     }
 

@@ -16,7 +16,7 @@ use std::{
 use tokio::time::{self, Instant};
 use tracing::debug;
 
-const TRUNCATIONS: &str = r#"engine_ledger_operation_duration_micros_count{op="truncate"}"#;
+const TRUNCATIONS: &str = r#"engine_ledger_operation_duration_seconds_count{op="truncate"}"#;
 const INTEGRITY: [&str; 3] = ["state mismatch", "checksum mismatch", "checkpoint mismatch"];
 
 fn integrity_diagnostic(log: &Path) -> Result<Option<String>> {

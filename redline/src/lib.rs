@@ -34,7 +34,7 @@ pub mod metrics {
     pub const ENGINE_TRANSACTIONS: &str = "engine_ledger_transactions";
     pub const RPC_HANDLED_TRANSACTIONS: &str = "mbv_transaction_processing_time_count";
     pub const RPC_ACCEPTED_TRANSACTIONS: &str = "mbv_transaction_skip_preflight_count";
-    pub const FAILED_TRANSACTIONS: &str = "engine_processor_failed_transactions";
+    pub const FAILED_TRANSACTIONS: &str = "engine_processor_failed_transactions_total";
 }
 
 pub async fn await_executed(er: &ErCtx, target: f64, timeout: Duration) -> Result<Duration> {
