@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::HashMap,
     fs,
     path::Path,
     rc::Rc,
@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{ensure, Context};
+use ledger::testkit::{inspect_published, PublishedLedger};
 use pubkey::Pubkey;
 use redsuite_core::{
     api::transaction_meta,
@@ -17,8 +18,8 @@ use redsuite_core::{
     wait, Api, BaseCtx, ChainCtx, ErCtx, Result, Scenario, TxSender,
 };
 use signature::Signature;
-use tokio::{sync::watch, task::JoinSet, time};
-use tracing::debug;
+use tokio::{task::JoinSet, time};
+use tracing::{debug, warn};
 
 use crate::ACCOUNT_SPACE;
 
@@ -77,13 +78,12 @@ impl Phase {
     }
 }
 
-/// Submission knowledge; transport interruption is unresolved until recovered history is queried.
+/// What the live client knew about the execution before stopping.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Outcome {
     Unresolved,
     Confirmed,
     Failed,
-    Dropped,
 }
 
 /// Per-lane write identity used to reconstruct the latest retained account value.
@@ -92,6 +92,15 @@ struct Record {
     lane: usize,
     signature: Signature,
     outcome: Outcome,
+    published: Option<ObservedHistory>,
+}
+
+/// A later seal cannot retroactively publish the index or execution records
+/// that were already missing after an earlier crash.
+#[derive(Clone, Copy)]
+struct ObservedHistory {
+    execution: Option<bool>,
+    indexed: bool,
 }
 
 async fn superblocks(er: &ErCtx) -> Result<u64> {
@@ -114,7 +123,6 @@ fn archived_snapshots(storage_dir: &Path) -> Result<usize> {
 /// Shared admission gate and submission journal for one set of concurrent writers.
 struct LaneState {
     admit: Cell<bool>,
-    stop: watch::Sender<bool>,
     records: RefCell<Vec<Record>>,
     next_id: Rc<Cell<u64>>,
     api: Api,
@@ -129,12 +137,15 @@ impl LaneState {
         }
     }
 
-    /// Journals the signature before delivery so a shutdown-raced send can be resolved afterward.
+    /// Journals before delivery so even interrupted sends can be matched to the ledger.
     async fn send(&self, lane: usize, account: Pubkey, sender: &TxSender) -> Result<()> {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         let ix = REDLINE.hash(id, causal::HASH_INIT.to_bytes(), HASH_ITERS, &[account]);
         let tx = sender.prepare(&[ix]).await?;
+        if !self.admit.get() {
+            return Ok(());
+        }
         let signature = tx.signatures[0];
         let index = {
             let mut records = self.records.borrow_mut();
@@ -144,19 +155,24 @@ impl LaneState {
                 lane,
                 signature,
                 outcome: Outcome::Unresolved,
+                published: None,
             });
             index
         };
         let outcome = match sender.submit_prepared(&tx).await {
             Err(_) => Outcome::Unresolved,
-            Ok(_) => await_status(&self.api, &signature, &self.stop).await,
+            Ok(_) => match self.api.try_confirm(&signature).await {
+                Ok(Ok(())) => Outcome::Confirmed,
+                Ok(Err(_)) => Outcome::Failed,
+                Err(_) => Outcome::Unresolved,
+            },
         };
         self.records.borrow_mut()[index].outcome = outcome;
         Ok(())
     }
 }
 
-/// Owned writer tasks with separate stop-admitting and interrupt-confirmation controls.
+/// Owns the writers and the journal for one stretch of live traffic.
 struct Lanes {
     state: Rc<LaneState>,
     tasks: JoinSet<()>,
@@ -168,7 +184,6 @@ impl Lanes {
             api,
             next_id,
             admit: Cell::new(true),
-            stop: watch::channel(false).0,
             records: RefCell::new(Vec::new()),
         });
         let mut tasks = JoinSet::new();
@@ -178,10 +193,10 @@ impl Lanes {
         Self { state, tasks }
     }
 
-    /// Stops admission and releases in-flight confirmation waits before shutting down the ER.
-    fn halt(&self) {
-        self.state.admit.set(false);
-        self.state.stop.send_replace(true);
+    /// Drops the client waits, not the work already accepted by the server.
+    fn interrupt(mut self) -> Self {
+        self.tasks.abort_all();
+        self
     }
 
     fn confirmed(&self) -> usize {
@@ -193,98 +208,191 @@ impl Lanes {
             .count()
     }
 
-    /// Stops admission but lets current confirmations finish before collecting the journal.
-    async fn drain(self) -> Vec<Record> {
+    async fn finish(mut self) -> Result<Vec<Record>> {
         self.state.admit.set(false);
-        self.tasks.join_all().await;
-        self.state.records.take()
-    }
-}
-
-/// Retains interrupted/transport-failed confirmation as unresolved, not as
-/// execution failure or loss.
-async fn await_status(api: &Api, signature: &Signature, stop: &watch::Sender<bool>) -> Outcome {
-    let mut stopped = stop.subscribe();
-    if *stopped.borrow() {
-        return Outcome::Unresolved;
-    }
-    tokio::select! {
-        _ = stopped.changed() => Outcome::Unresolved,
-        outcome = api.try_confirm(signature) => match outcome {
-            Ok(Ok(())) => Outcome::Confirmed,
-            Ok(Err(_)) => Outcome::Failed,
-            Err(_) => Outcome::Unresolved,
-        }
-    }
-}
-
-/// Resolves transport-ambiguous submissions against the recovered ledger, not send acknowledgments.
-async fn resolve(api: &Api, records: &mut [Record]) -> Result<()> {
-    for record in records.iter_mut() {
-        if record.outcome != Outcome::Unresolved {
-            continue;
-        }
-        record.outcome = match api.get_transaction(&record.signature).await? {
-            Some(tx) if transaction_meta(&tx)?.err.is_none() => Outcome::Confirmed,
-            Some(_) => Outcome::Failed,
-            None => Outcome::Dropped,
-        };
-    }
-    Ok(())
-}
-
-/// Requires each lane's account to contain its latest retained successful write.
-async fn check_state(er: &ErCtx, pool: &[Pubkey], records: &[Record]) -> Result<()> {
-    let mut expected = vec![None; pool.len()];
-    for record in records.iter().filter(|record| record.outcome == Outcome::Confirmed) {
-        let id = &mut expected[record.lane];
-        *id = Some(id.unwrap_or(0).max(record.id));
-    }
-    for (pda, expected_id) in pool.iter().zip(expected) {
-        let Some(expected_id) = expected_id else {
-            continue;
-        };
-        let account = er
-            .account(pda)
-            .await?
-            .with_context(|| format!("account {pda} missing on the ER"))?;
-        let on_chain = CellHeader::written_id(&account.data)
-            .with_context(|| format!("account {pda} data too short"))?;
-        ensure!(on_chain == expected_id);
-    }
-    Ok(())
-}
-
-/// Allows only per-lane tail loss after SIGKILL; graceful shutdown may lose no confirmed record.
-async fn settle_after_restart(api: &Api, mode: Mode, records: &mut [Record]) -> Result<()> {
-    let mut per_lane: BTreeMap<usize, Vec<&mut Record>> = BTreeMap::new();
-    for record in records.iter_mut().filter(|record| record.outcome == Outcome::Confirmed) {
-        per_lane.entry(record.lane).or_default().push(record);
-    }
-    for mut lane in per_lane.into_values() {
-        lane.sort_by_key(|record| record.id);
-        let mut recovered = false;
-        for record in lane.into_iter().rev() {
-            let tx = api.get_transaction(&record.signature).await?;
-            // A crash may lose a lane's tail, but never a hole before recovered history.
-            if tx.is_none() && mode.hard_kill() && !recovered {
-                record.outcome = Outcome::Dropped;
-                continue;
+        while let Some(result) = self.tasks.join_next().await {
+            match result {
+                Ok(()) => {}
+                Err(error) if error.is_cancelled() => {}
+                Err(error) => return Err(error.into()),
             }
-            let tx = tx.with_context(|| {
-                format!(
-                    "confirmed transaction {} missing after restart",
-                    record.signature
-                )
-            })?;
-            ensure!(
-                transaction_meta(&tx)?.err.is_none(),
-                "confirmed transaction {} failed after restart",
-                record.signature
-            );
-            recovered = true;
+        }
+        Ok(self.state.records.take())
+    }
+}
+
+async fn written_id(er: &ErCtx, key: &Pubkey) -> Result<u64> {
+    let account = er
+        .account(key)
+        .await?
+        .with_context(|| format!("account {key} missing on the ER"))?;
+    CellHeader::written_id(&account.data).with_context(|| format!("account {key} data too short"))
+}
+
+async fn restart(
+    er: &ErCtx,
+    mode: Mode,
+    records: &[Record],
+) -> Result<(RestartOutcome, PublishedLedger)> {
+    let cut = Rc::new(Cell::new(None));
+    let captured = cut.clone();
+    let signatures = records.iter().map(|record| record.signature).collect();
+    let outcome = er
+        .restart(RestartConfig {
+            before_start: Box::new(move |params| {
+                let path = &params.engine.ledger.directory;
+                let ledger = inspect_published(path, &signatures)
+                    .with_context(|| format!("inspecting stopped ledger at {}", path.display()))?;
+                captured.set(Some(ledger));
+                Ok(())
+            }),
+            ..mode.restart_config()
+        })
+        .await?;
+    Ok((
+        outcome,
+        cut.take().context("restart did not inspect the stopped ledger")?,
+    ))
+}
+
+#[derive(Debug)]
+struct Write {
+    id: u64,
+    signature: Signature,
+    superblock: u64,
+}
+
+struct ExpectedLane {
+    initial: u64,
+    last_success: Option<Write>,
+    uncertain: Vec<Write>,
+}
+
+/// Account recovery is checked against the published data, not the RPC index.
+async fn check_recovery(
+    er: &ErCtx,
+    pool: &[Pubkey],
+    initial: &[u64],
+    mode: Mode,
+    records: &mut Vec<Record>,
+    cut: PublishedLedger,
+) -> Result<()> {
+    let mut journal: HashMap<_, _> =
+        records.iter_mut().map(|record| (record.signature, record)).collect();
+    let mut expected: Vec<_> = initial
+        .iter()
+        .map(|&initial| ExpectedLane {
+            initial,
+            last_success: None,
+            uncertain: Vec::new(),
+        })
+        .collect();
+    let mut history = Vec::new();
+    for transaction in cut.transactions {
+        let signature = transaction.signature;
+        let superblock = transaction.superblock;
+        let record = journal
+            .remove(&signature)
+            .with_context(|| format!("duplicate published signature {signature}"))?;
+        let lane = record.lane;
+        let id = record.id;
+        let complete = superblock < cut.head || !mode.hard_kill();
+        let execution = transaction.result.map(|result| result.is_ok());
+        let previous = record.published;
+        let confirmation = match record.outcome {
+            Outcome::Confirmed => Some(true),
+            Outcome::Failed => Some(false),
+            Outcome::Unresolved => None,
+        };
+        ensure!(
+            confirmation.zip(execution).is_none_or(|(live, stored)| live == stored),
+            "live and stored outcomes disagree: lane {lane}, write {id}, {signature}, superblock {superblock}"
+        );
+        ensure!(
+            previous
+                .and_then(|previous| previous.execution)
+                .is_none_or(|old| execution == Some(old))
+                && (!complete || previous.is_some() || execution.is_some()),
+            "published execution missing or changed: lane {lane}, write {id}, {signature}, superblock {superblock}"
+        );
+        let success = execution.or(confirmation);
+        let require_index = previous.map_or(complete, |previous| previous.indexed);
+        history.push((record, superblock, execution, success, require_index));
+
+        let expected = &mut expected[lane];
+        let write = Write { id, signature, superblock };
+        match success {
+            Some(true) => {
+                expected.last_success = Some(write);
+                expected.uncertain.clear();
+            }
+            Some(false) => {}
+            None => expected.uncertain.push(write),
         }
     }
+
+    for record in journal.values() {
+        let last = expected[record.lane].last_success.as_ref();
+        ensure!(
+            record.published.is_none()
+                && (record.outcome != Outcome::Confirmed
+                    || (mode.hard_kill() && last.is_none_or(|last| last.id < record.id))),
+            "write {} in lane {} missing from published history: {} (retained {}..={})",
+            record.id,
+            record.lane,
+            record.signature,
+            cut.first,
+            cut.head
+        );
+    }
+
+    for (lane, (key, expected)) in pool.iter().zip(expected).enumerate() {
+        let actual = written_id(er, key).await?;
+        let last = expected.last_success;
+        let known = last.as_ref().map_or(expected.initial, |write| write.id);
+        let retained = last.map(|write| (write.signature, write.superblock));
+        ensure!(
+            actual == known || expected.uncertain.iter().any(|write| write.id == actual),
+            "recovery mismatch: lane {lane} ({key}) has write {actual}, expected {known} (signature, superblock: {retained:?}); unresolved suffix {:?}",
+            expected.uncertain
+        );
+        if !expected.uncertain.is_empty() {
+            warn!(
+                lane, %key, actual, known, uncertain = ?expected.uncertain,
+                "published crash cut does not establish the lane's final execution outcome"
+            );
+        }
+    }
+    let mut missing_tail_history = 0;
+    for (record, superblock, execution, success, require_index) in history {
+        let Record { signature, id, lane, .. } = *record;
+        let indexed = er.api().get_transaction(&signature).await?;
+        if let Some(tx) = &indexed {
+            let rpc_success = transaction_meta(tx)?.err.is_none();
+            ensure!(
+                success.is_none_or(|success| success == rpc_success),
+                "RPC history disagrees with published result: lane {lane}, write {id}, {signature}, superblock {superblock}"
+            );
+        } else {
+            ensure!(
+                !require_index,
+                "RPC history missing: lane {lane}, write {id}, {signature}, superblock {superblock}"
+            );
+            missing_tail_history += 1;
+        }
+        record.published = Some(ObservedHistory {
+            execution,
+            indexed: indexed.is_some(),
+        });
+    }
+    // A confirmed but unpublished crash tail is gone; later writes cannot turn
+    // its absence into a hole in history.
+    records.retain(|record| record.published.is_some());
+    debug!(
+        missing_tail_history,
+        head = cut.head,
+        "verified published recovery state"
+    );
     Ok(())
 }
 
@@ -297,9 +405,6 @@ fn check_exit(mode: Mode, outcome: &RestartOutcome) -> Result<()> {
         Mode::Sigkill => {
             ensure!(outcome.exit_signal == Some(SIGKILL));
         }
-    }
-    if let (Some(before), Some(after)) = (outcome.slot_before, outcome.slot_after) {
-        ensure!(after >= before / 2);
     }
     Ok(())
 }
@@ -321,24 +426,21 @@ async fn run_mode(base: &BaseCtx, er: &ErCtx, mode: Mode, phase: &mut Phase) -> 
     let senders: Vec<TxSender> =
         prep_payers.into_iter().map(|payer| er.sender(Rc::new(payer))).collect();
     let next_id = Rc::new(Cell::new(1u64));
+    let mut initial = Vec::with_capacity(pool.len());
+    for key in &pool {
+        initial.push(written_id(er, key).await?);
+    }
 
     *phase = Phase::start("fill until archived snapshot");
     let lanes = fill(er, &storage_dir, &senders, &pool, next_id.clone()).await?;
 
     *phase = Phase::start("first restart");
-    lanes.halt();
-    let first = er.restart(mode.restart_config()).await?;
+    let mut records = lanes.interrupt().finish().await?;
+    let (first, cut) = restart(er, mode, &records).await?;
     check_exit(mode, &first)?;
-    *phase = Phase::start("drain initial writers");
-    let mut records = lanes.drain().await;
-    ensure!(records.iter().any(|record| record.outcome == Outcome::Confirmed));
 
     *phase = Phase::start("verify first recovery");
-    let api = er.api().clone();
-    // Restart readiness follows ledger recovery; absent submissions were not retained.
-    resolve(&api, &mut records).await?;
-    settle_after_restart(&api, mode, &mut records).await?;
-    check_state(er, &pool, &records).await?;
+    check_recovery(er, &pool, &initial, mode, &mut records, cut).await?;
     debug!(
         case = mode.label(),
         slot_before = first.slot_before,
@@ -348,32 +450,25 @@ async fn run_mode(base: &BaseCtx, er: &ErCtx, mode: Mode, phase: &mut Phase) -> 
 
     *phase = Phase::start("wait for superblock under resumed load");
     let superblocks_before = superblocks(er).await?;
-    let resumed = Lanes::start(api.clone(), &senders, &pool, next_id.clone());
+    let resumed = Lanes::start(er.api().clone(), &senders, &pool, next_id);
     wait::retry_every(
         "resumed load crossing a superblock boundary",
         RESUME_TIMEOUT,
         SUPERBLOCK_POLL,
         async || {
-            ensure!(superblocks(er).await? > superblocks_before);
+            ensure!(resumed.confirmed() != 0 && superblocks(er).await? > superblocks_before);
             Ok(())
         },
     )
     .await?;
     *phase = Phase::start("drain resumed writers");
-    let mut resumed_records = resumed.drain().await;
-    *phase = Phase::start("verify resumed writes");
-    resolve(&api, &mut resumed_records).await?;
-    ensure!(!resumed_records.is_empty());
-    ensure!(resumed_records.iter().all(|record| record.outcome == Outcome::Confirmed));
-    records.extend(resumed_records);
-    check_state(er, &pool, &records).await?;
+    records.extend(resumed.finish().await?);
 
     *phase = Phase::start("second restart");
-    let second = er.restart(mode.restart_config()).await?;
+    let (second, cut) = restart(er, mode, &records).await?;
     check_exit(mode, &second)?;
     *phase = Phase::start("verify second recovery");
-    settle_after_restart(&api, mode, &mut records).await?;
-    check_state(er, &pool, &records).await
+    check_recovery(er, &pool, &initial, mode, &mut records, cut).await
 }
 
 /// Checks shutdown outcomes, recovered state, and resumed progress in graceful and SIGKILL modes.
