@@ -115,20 +115,28 @@ impl PrivateErScenario for ProgramUpgradeConsistency {
             )?,
         )
         .await?;
-        let upstream = topology::BaseEndpoints::from_base(&base)?;
-        let (hot_proxy, cold_proxy) =
-            try_join(Proxy::spawn(upstream.clone()), Proxy::spawn(upstream)).await?;
+        let (hot_proxy, cold_proxy) = try_join(Proxy::spawn(&base), Proxy::spawn(&base)).await?;
         let hot_faults = hot_proxy.scope()?;
         let cold_faults = cold_proxy.scope()?;
-        let options = |label: &str, proxy: &Proxy| ErOptions {
+        let options = |label: &str| ErOptions {
             label: label.into(),
-            base_endpoints: Some(proxy.endpoints()),
-
             ..ErOptions::default()
         };
         let (hot, cold) = try_join(
-            topology::private_er(&base, options("upgrade-hot", &hot_proxy)),
-            topology::private_er(&base, options("upgrade-cold", &cold_proxy)),
+            topology::private_er(
+                &base,
+                ErOptions {
+                    proxy: Some(&hot_proxy),
+                    ..options("upgrade-hot")
+                },
+            ),
+            topology::private_er(
+                &base,
+                ErOptions {
+                    proxy: Some(&cold_proxy),
+                    ..options("upgrade-cold")
+                },
+            ),
         )
         .await?;
         Ok(Self {

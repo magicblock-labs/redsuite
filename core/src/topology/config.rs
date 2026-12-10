@@ -20,8 +20,12 @@ use signer::Signer;
 use tracing::warn;
 use url::Url;
 
-use super::{process, state::Storage};
-use crate::{catalog::Fixture, BaseCtx, ChainCtx, Result};
+use super::{
+    identity,
+    process::{self, PortLease},
+    state::Storage,
+};
+use crate::{catalog::Fixture, netfault::Proxy, BaseCtx, ChainCtx, Result};
 
 const LEDGER_SIZE_LIMIT_UNREACHABLE: u64 = 1 << 60;
 
@@ -165,6 +169,16 @@ pub fn er_bin_path() -> Result<PathBuf> {
     which(ER_BIN).with_context(|| {
         format!("{ER_BIN} not found — set {ER_BIN_ENV} to the built binary or put it on PATH")
     })
+}
+
+pub fn find_magicblock_bin(er: &Path) -> Result<PathBuf> {
+    let path = explicit_bin("MAGICBLOCK_BIN")?.unwrap_or_else(|| er.with_file_name("magicblock"));
+    ensure!(
+        path.is_file(),
+        "magicblock CLI missing at {}; build it beside the validator or set MAGICBLOCK_BIN",
+        path.display()
+    );
+    Ok(path)
 }
 
 // The verifier ships beside the ER binary in the validator build tree; an
@@ -416,8 +430,7 @@ pub(super) fn verifier_params(
     params
 }
 
-// A validated launch, shared by the attached ER and every private ER;
-// command() stays pure so restarts rebuild the exact same invocation.
+// The persisted launch config for an owned leader or verifier.
 pub(super) struct Plan<P> {
     pub(super) bin: PathBuf,
     pub(super) config_path: PathBuf,
@@ -428,30 +441,94 @@ pub(super) type ErPlan = Plan<LeaderParams>;
 pub(super) type VerifierPlan = Plan<VerifierParams>;
 
 impl<P: Serialize> Plan<P> {
-    pub(super) fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.bin);
-        cmd.arg(&self.config_path);
-        for (key, _) in env::vars_os() {
-            if key.to_string_lossy().starts_with("MBV_") {
-                cmd.env_remove(&key);
-            }
-        }
-        if env::var_os("RUST_LOG").is_none() {
-            cmd.env("RUST_LOG", "info");
-        }
-        cmd
-    }
-
-    pub(super) fn spawn(&self, log: &Path) -> Result<Child> {
+    fn write_config(&self) -> Result<()> {
         if let Some(dir) = self.config_path.parent() {
             fs::create_dir_all(dir)?;
         }
         fs::write(&self.config_path, toml::to_string(&self.params)?)?;
-        process::spawn_child(self.command(), log)
+        Ok(())
+    }
+
+    pub(super) fn spawn(&self, log: &Path) -> Result<Child> {
+        self.write_config()?;
+        self.spawn_prepared(log)
+    }
+
+    fn spawn_prepared(&self, log: &Path) -> Result<Child> {
+        let mut cmd = managed_command(&self.bin);
+        cmd.arg(&self.config_path);
+        process::spawn_child(cmd, log)
     }
 }
 
+fn managed_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    for (key, _) in env::vars_os() {
+        if key.to_string_lossy().to_ascii_uppercase().starts_with("MBV_") {
+            cmd.env_remove(&key);
+        }
+    }
+    if env::var_os("RUST_LOG").is_none() {
+        cmd.env("RUST_LOG", "info");
+    }
+    cmd
+}
+
 impl ErPlan {
+    pub(super) async fn spawn_initial(
+        &self,
+        base: &BaseCtx,
+        endpoints: &BaseEndpoints,
+        ports: &mut PortLease,
+        log: &Path,
+    ) -> Result<Child> {
+        let managed_base = base.config().environment.is_none();
+        if managed_base {
+            ensure!(
+                self.params.rpc_url() == endpoints.rpc_url.as_str(),
+                "ER settings changed the base RPC selected by the managed topology"
+            );
+        }
+        let identity = self.identity();
+        identity::ensure_identity_funded(base, &identity).await?;
+        self.write_config()?;
+        if managed_base {
+            self.provision()
+                .await
+                .with_context(|| format!("provisioning leader {identity}"))?;
+        }
+        ports.release();
+        self.spawn_prepared(log)
+    }
+
+    async fn provision(&self) -> Result<()> {
+        let bin = find_magicblock_bin(&self.bin)?;
+        let mut command = tokio::process::Command::from(managed_command(&bin));
+        let output = tokio::time::timeout(
+            ER_READY_TIMEOUT,
+            command
+                .arg("setup-validator")
+                .arg("--config")
+                .arg(&self.config_path)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .context("validator setup timed out")?
+        .context("failed to run magicblock setup-validator")?;
+        ensure!(
+            output.status.success(),
+            "magicblock setup-validator exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(())
+    }
+
+    pub(super) fn identity(&self) -> Pubkey {
+        self.params.engine.authority.local.pubkey()
+    }
+
     pub(super) fn replication_port(&self) -> u16 {
         self.params.engine.replication.bind_address.port()
     }
@@ -484,33 +561,33 @@ fn with_api_key(mut grpc_url: Url) -> Url {
     grpc_url
 }
 
-pub struct ErOptions {
+pub struct ErOptions<'a> {
     pub label: String,
     pub followers: usize,
     pub settings: Settings,
-    pub base_endpoints: Option<BaseEndpoints>,
+    pub proxy: Option<&'a Proxy>,
 }
 
-impl Default for ErOptions {
+impl Default for ErOptions<'_> {
     fn default() -> Self {
         Self {
             label: String::new(),
             followers: 0,
             settings: Box::new(|_| {}),
-            base_endpoints: None,
+            proxy: None,
         }
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct BaseEndpoints {
-    pub rpc_url: Url,
-    pub ws_url: Url,
-    pub grpc_url: Url,
+pub(crate) struct BaseEndpoints {
+    pub(crate) rpc_url: Url,
+    pub(crate) ws_url: Url,
+    pub(crate) grpc_url: Url,
 }
 
 impl BaseEndpoints {
-    pub fn from_base(base: &BaseCtx) -> Result<Self> {
+    pub(crate) fn from_base(base: &BaseCtx) -> Result<Self> {
         let (grpc_url, _) = base.grpc().context("base L1 Yellowstone gRPC endpoint missing")?;
         Ok(Self {
             rpc_url: base.api().url().clone(),

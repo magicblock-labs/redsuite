@@ -12,7 +12,7 @@ pub const ENV_VARS: &[(&str, &str)] = &[
         "the verifier binary for replicated topologies (else beside the ER \
          binary, else on PATH)",
     ),
-    ("MAGICBLOCK_BIN", "the healthcheck CLI (else beside the ER binary)"),
+    ("MAGICBLOCK_BIN", "the operator CLI (else beside the ER binary)"),
     (
         "MAGICBLOCK_CALCULATOR_SO",
         "the calculator ELF (else ../deploy/v42_calculator_program.so beside the ER binary)",
