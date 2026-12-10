@@ -2493,6 +2493,7 @@ dependencies = [
  "pinocchio 0.10.2",
  "pinocchio-log",
  "pinocchio-system",
+ "rkyv 0.7.46",
  "serde",
  "solana-address 2.6.1",
  "solana-instruction 3.4.0",

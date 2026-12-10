@@ -53,6 +53,11 @@ pub enum Instruction {
     PrepareDelegateV2 {
         id: CellId,
     },
+    /// Forward an encoded inline commit that is too large for a transaction packet.
+    InvokeInlineCommit {
+        start: u32,
+        end: u32,
+    },
 }
 
 impl Instruction {
