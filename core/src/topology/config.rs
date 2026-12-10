@@ -18,10 +18,14 @@ use pubkey::Pubkey;
 use serde::Serialize;
 use signer::Signer;
 use tracing::warn;
-use url::{Host, Url};
+use url::Url;
 
-use super::{process, state::Storage};
-use crate::{catalog::Fixture, BaseCtx, ChainCtx, Result};
+use super::{
+    identity,
+    process::{self, PortLease},
+    state::Storage,
+};
+use crate::{catalog::Fixture, netfault::Proxy, BaseCtx, ChainCtx, Result};
 
 const LEDGER_SIZE_LIMIT_UNREACHABLE: u64 = 1 << 60;
 
@@ -426,8 +430,7 @@ pub(super) fn verifier_params(
     params
 }
 
-// A validated launch, shared by the attached ER and every private ER;
-// command() stays pure so restarts rebuild the exact same invocation.
+// The persisted launch config for an owned leader or verifier.
 pub(super) struct Plan<P> {
     pub(super) bin: PathBuf,
     pub(super) config_path: PathBuf,
@@ -438,7 +441,7 @@ pub(super) type ErPlan = Plan<LeaderParams>;
 pub(super) type VerifierPlan = Plan<VerifierParams>;
 
 impl<P: Serialize> Plan<P> {
-    pub(super) fn write_config(&self) -> Result<()> {
+    fn write_config(&self) -> Result<()> {
         if let Some(dir) = self.config_path.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -451,7 +454,7 @@ impl<P: Serialize> Plan<P> {
         self.spawn_prepared(log)
     }
 
-    pub(super) fn spawn_prepared(&self, log: &Path) -> Result<Child> {
+    fn spawn_prepared(&self, log: &Path) -> Result<Child> {
         let mut cmd = managed_command(&self.bin);
         cmd.arg(&self.config_path);
         process::spawn_child(cmd, log)
@@ -472,18 +475,33 @@ fn managed_command(bin: &Path) -> Command {
 }
 
 impl ErPlan {
-    pub(super) async fn provision_local(&self) -> Result<()> {
-        let rpc = Url::parse(self.params.rpc_url()).context("invalid leader base RPC")?;
-        let local = match rpc.host() {
-            Some(Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(Host::Ipv6(ip)) => ip.is_loopback(),
-            _ => false,
-        };
-        ensure!(
-            local,
-            "automatic leader provisioning requires a loopback base RPC"
-        );
+    pub(super) async fn spawn_initial(
+        &self,
+        base: &BaseCtx,
+        endpoints: &BaseEndpoints,
+        ports: &mut PortLease,
+        log: &Path,
+    ) -> Result<Child> {
+        let managed_base = base.config().environment.is_none();
+        if managed_base {
+            ensure!(
+                self.params.rpc_url() == endpoints.rpc_url.as_str(),
+                "ER settings changed the base RPC selected by the managed topology"
+            );
+        }
+        let identity = self.identity();
+        identity::ensure_identity_funded(base, &identity).await?;
+        self.write_config()?;
+        if managed_base {
+            self.provision()
+                .await
+                .with_context(|| format!("provisioning leader {identity}"))?;
+        }
+        ports.release();
+        self.spawn_prepared(log)
+    }
 
+    async fn provision(&self) -> Result<()> {
         let bin = find_magicblock_bin(&self.bin)?;
         let mut command = tokio::process::Command::from(managed_command(&bin));
         let output = tokio::time::timeout(
@@ -505,6 +523,10 @@ impl ErPlan {
             String::from_utf8_lossy(&output.stderr).trim()
         );
         Ok(())
+    }
+
+    pub(super) fn identity(&self) -> Pubkey {
+        self.params.engine.authority.local.pubkey()
     }
 
     pub(super) fn replication_port(&self) -> u16 {
@@ -539,33 +561,33 @@ fn with_api_key(mut grpc_url: Url) -> Url {
     grpc_url
 }
 
-pub struct ErOptions {
+pub struct ErOptions<'a> {
     pub label: String,
     pub followers: usize,
     pub settings: Settings,
-    pub base_endpoints: Option<BaseEndpoints>,
+    pub proxy: Option<&'a Proxy>,
 }
 
-impl Default for ErOptions {
+impl Default for ErOptions<'_> {
     fn default() -> Self {
         Self {
             label: String::new(),
             followers: 0,
             settings: Box::new(|_| {}),
-            base_endpoints: None,
+            proxy: None,
         }
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct BaseEndpoints {
-    pub rpc_url: Url,
-    pub ws_url: Url,
-    pub grpc_url: Url,
+pub(crate) struct BaseEndpoints {
+    pub(crate) rpc_url: Url,
+    pub(crate) ws_url: Url,
+    pub(crate) grpc_url: Url,
 }
 
 impl BaseEndpoints {
-    pub fn from_base(base: &BaseCtx) -> Result<Self> {
+    pub(crate) fn from_base(base: &BaseCtx) -> Result<Self> {
         let (grpc_url, _) = base.grpc().context("base L1 Yellowstone gRPC endpoint missing")?;
         Ok(Self {
             rpc_url: base.api().url().clone(),

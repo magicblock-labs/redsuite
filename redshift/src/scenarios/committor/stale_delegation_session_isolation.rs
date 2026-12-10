@@ -298,13 +298,13 @@ pub struct StaleDelegationSessionIsolation {
 
 impl Scenario for StaleDelegationSessionIsolation {
     async fn setup(base: Rc<BaseCtx>, er: ErCtx, _: ()) -> Result<Self> {
-        let proxy = Proxy::spawn(topology::BaseEndpoints::from_base(&base)?).await?;
+        let proxy = Proxy::spawn(&base).await?;
         let faults = proxy.scope()?;
         let er_a = topology::private_er(
             &base,
             ErOptions {
                 label: LABEL_A.to_owned(),
-                base_endpoints: Some(proxy.endpoints()),
+                proxy: Some(&proxy),
                 ..Default::default()
             },
         )

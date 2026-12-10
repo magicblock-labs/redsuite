@@ -67,14 +67,9 @@ impl GroupEr {
             });
         }
 
+        let proxy = if group.proxy { Some(Rc::new(Proxy::spawn(base).await?)) } else { None };
         let mut options = group.options();
-        let proxy = if group.proxy {
-            let proxy = Rc::new(Proxy::spawn(BaseEndpoints::from_base(base)?).await?);
-            options.base_endpoints = Some(proxy.endpoints());
-            Some(proxy)
-        } else {
-            None
-        };
+        options.proxy = proxy.as_deref();
         let er = private_er(base, options).await?;
         er.wait_ready(config::ER_READY_TIMEOUT).await?;
         let mut ctx = er.ctx().clone();
@@ -281,7 +276,15 @@ impl PrivateEr {
     }
 }
 
-pub async fn private_er(base: &BaseCtx, options: ErOptions) -> Result<PrivateEr> {
+pub async fn private_er(base: &BaseCtx, options: ErOptions<'_>) -> Result<PrivateEr> {
+    let direct;
+    let endpoints = match options.proxy {
+        Some(proxy) => proxy.endpoints_for(base)?,
+        None => {
+            direct = BaseEndpoints::from_base(base)?;
+            &direct
+        }
+    };
     let allowed_followers = (0..options.followers)
         .map(|index| {
             identity::identity_for_label(&follower_label(&options.label, index))
@@ -301,16 +304,12 @@ pub async fn private_er(base: &BaseCtx, options: ErOptions) -> Result<PrivateEr>
     storage.clear()?;
     let log = dir.join(format!("er-{}.log", options.label));
     let role = if allowed_followers.is_empty() { "private-er" } else { "leader" };
-    let endpoints = match options.base_endpoints {
-        Some(endpoints) => endpoints,
-        None => BaseEndpoints::from_base(base)?,
-    };
     let plan = ErPlan {
         bin: er_bin,
         config_path: config::config_path(&dir, &options.label),
         params: config::leader_params(
             er_identity,
-            &endpoints,
+            endpoints,
             ErPorts {
                 rpc: rpc_port,
                 metrics: metrics_port,
@@ -321,20 +320,12 @@ pub async fn private_er(base: &BaseCtx, options: ErOptions) -> Result<PrivateEr>
             options.settings,
         )?,
     };
-    let identity_pubkey = plan.params.engine.authority.local.pubkey();
-    identity::ensure_identity_funded(base, &identity_pubkey).await?;
-    plan.write_config()?;
-    if base.config().environment.is_none() {
-        plan.provision_local().await.with_context(|| {
-            format!(
-                "provisioning leader `{}` ({identity_pubkey})",
-                options.label
-            )
-        })?;
-    }
+    let identity_pubkey = plan.identity();
     debug!(%options.label, log = %log.display(), "starting rollup");
-    ports.release();
-    let child = plan.spawn_prepared(&log)?;
+    let child = plan
+        .spawn_initial(base, endpoints, &mut ports, &log)
+        .await
+        .with_context(|| format!("starting rollup `{}`", options.label))?;
     let (bin_version, bin_fingerprint) = report::binary_provenance(&plan.bin);
     let launch = LaunchRecord {
         label: options.label,

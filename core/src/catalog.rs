@@ -56,7 +56,7 @@ impl ErGroup {
         }
     }
 
-    pub fn options(&self) -> ErOptions {
+    pub fn options(&self) -> ErOptions<'_> {
         ErOptions {
             label: self.label.to_owned(),
             settings: Box::new(self.settings),

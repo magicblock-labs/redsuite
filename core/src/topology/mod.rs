@@ -8,11 +8,12 @@ mod state;
 mod status;
 mod yellowstone;
 
+pub(crate) use config::BaseEndpoints;
 pub use config::{
     er_bin_path, find_magicblock_bin, local_account_owners, redline_alias_ids,
-    redline_loader_v3_pair, redshift_loader_v3_target, BaseEndpoints, ErOptions, RestartConfig,
-    CLONE_URL_ENV, COMMITTOR_ID, DLP_ID, ER_BIN_ENV, ER_READY_TIMEOUT, HYDRA_EPHEMERAL_ID,
-    OUTBOX_INTENT_ID, SERVICE_OWNERS, VERIFIER_BIN_ENV,
+    redline_loader_v3_pair, redshift_loader_v3_target, ErOptions, RestartConfig, CLONE_URL_ENV,
+    COMMITTOR_ID, DLP_ID, ER_BIN_ENV, ER_READY_TIMEOUT, HYDRA_EPHEMERAL_ID, OUTBOX_INTENT_ID,
+    SERVICE_OWNERS, VERIFIER_BIN_ENV,
 };
 pub use identity::{identity_for_label, identity_keypair};
 pub use private::{private_er, GroupEr, PrivateEr, RestartOutcome};

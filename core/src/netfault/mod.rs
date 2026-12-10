@@ -5,7 +5,7 @@ mod ws;
 use crate::{
     topology::BaseEndpoints,
     transport::{http as rpc_http, NETWORK_TIMEOUT},
-    wait, Result,
+    wait, BaseCtx, ChainCtx, Result,
 };
 use anyhow::{ensure, Context};
 use pubkey::Pubkey;
@@ -22,6 +22,7 @@ use tokio::{
     task::{self, JoinHandle},
     time,
 };
+use url::Url;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -476,12 +477,15 @@ impl Drop for Faults {
 /// Owns the base-chain HTTP/WS listeners and their connection tasks.
 pub struct Proxy {
     runtime: Shared,
+    upstream_rpc: Url,
     endpoints: BaseEndpoints,
     listeners: [JoinHandle<()>; 2],
 }
 
 impl Proxy {
-    pub async fn spawn(upstream: BaseEndpoints) -> Result<Self> {
+    pub async fn spawn(base: &BaseCtx) -> Result<Self> {
+        let upstream = BaseEndpoints::from_base(base)?;
+        let upstream_rpc = upstream.rpc_url.clone();
         let runtime = Rc::new(RefCell::new(Runtime::default()));
         let http_listener = TcpListener::bind("127.0.0.1:0").await?;
         let ws_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -499,11 +503,20 @@ impl Proxy {
             )),
             task::spawn_local(ws::accept(ws_listener, upstream.ws_url, runtime.clone())),
         ];
-        Ok(Self { runtime, endpoints, listeners })
+        Ok(Self {
+            runtime,
+            upstream_rpc,
+            endpoints,
+            listeners,
+        })
     }
 
-    pub fn endpoints(&self) -> BaseEndpoints {
-        self.endpoints.clone()
+    pub(crate) fn endpoints_for(&self, base: &BaseCtx) -> Result<&BaseEndpoints> {
+        ensure!(
+            &self.upstream_rpc == base.api().url(),
+            "fault proxy belongs to a different base chain"
+        );
+        Ok(&self.endpoints)
     }
 
     pub fn scope(&self) -> Result<Faults> {
