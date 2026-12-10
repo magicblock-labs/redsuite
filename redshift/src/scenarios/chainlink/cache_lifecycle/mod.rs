@@ -21,7 +21,7 @@ use std::{ops::Range, rc::Rc, time::Duration};
 
 pub const CACHE_CAPACITY: usize = 256;
 const FETCH_BATCH: usize = 32;
-const EVICTIONS: &str = "engine_keeper_account_cache_evictions";
+const EVICTIONS: &str = "engine_keeper_account_cache_evictions_total";
 
 /// Witnesses mirror eviction/refetch while requiring protected resident images to remain unchanged.
 /// Uses local-only reads for the eviction witness so observation cannot refill the cache entry.

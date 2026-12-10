@@ -51,7 +51,7 @@ const TX_COUNT: &str = metrics::ENGINE_TRANSACTIONS;
 const BUSY_EXECUTORS: &str = "engine_processor_busy_executors";
 const BLOCKED_TRANSACTIONS: &str = "engine_processor_blocked_transactions";
 const PENDING_TRANSACTIONS: &str = "engine_ledger_pending_transactions";
-const ORDERING_DEPENDENCIES: &str = "engine_processor_ordering_dependencies";
+const ORDERING_DEPENDENCIES: &str = "engine_processor_ordering_dependencies_total";
 const REQUIRED_METRICS: [&str; 5] = [
     TX_COUNT,
     BUSY_EXECUTORS,

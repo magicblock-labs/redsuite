@@ -121,9 +121,10 @@ export MAGICBLOCK_VALIDATOR_BIN="$validator_dir/target/release/magicblock-valida
 
 The verifier is needed for replication checks and is discovered beside the
 leader binary, then on `PATH`; `MAGICBLOCK_VERIFIER_BIN` overrides discovery.
-For replication checks, use a validator build with Engine 0.28.0 to match
-Redshift's storage codecs. Fresh verifiers can replay from genesis before the
-first snapshot; imported leader state requires a snapshot before verifiers start.
+Use a validator build that matches Redshift's storage codecs and exposes the
+current Engine metrics, including operation histograms in seconds. Fresh verifiers
+can replay from genesis before the first snapshot; imported leader state requires
+a snapshot before verifiers start.
 The harness loads `magicblock_committor_program.so` from `../deploy` relative
 to the leader binary's directory (normally `target/deploy`). Preserve that
 layout when moving a build; a host build alone does not produce the committor.

@@ -53,6 +53,13 @@ static STORAGE: ErGroup = ErGroup {
     },
     ..ErGroup::new("storage")
 };
+static RESTART: ErGroup = ErGroup {
+    settings: |params| {
+        (STORAGE.settings)(params);
+        params.engine.ledger.size_limit = i64::MAX as u64;
+    },
+    ..ErGroup::new("restart-under-load")
+};
 static FOLLOWER_RECOVERY: ErGroup = ErGroup {
     settings: |p| {
         p.engine.blockstore.superblock = 0;
@@ -111,7 +118,7 @@ pub fn catalog() -> Vec<ScenarioEntry> {
         .prepare_with(&replication::replication_promotion::PREPARE),
         scenario!(
             lifecycle::restart_under_load::RestartUnderLoad,
-            exclusive(&STORAGE, &[Fixture::RedlineProgram], ())
+            exclusive(&RESTART, &[Fixture::RedlineProgram], ())
         ),
         scenario!(
             storage::ledger_retention_consistency::LedgerRetentionConsistency,

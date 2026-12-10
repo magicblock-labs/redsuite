@@ -250,7 +250,7 @@ async fn check_transactions(storage: &Path, signatures: &[(Signature, u64)]) -> 
         Ok(())
     }
     .await;
-    // Closing the handle's queues stops the ledger workers before we join them.
+    // Join the ledger workers before discarding the inspection copy.
     let reason = shutdown.terminate().await;
     checked?;
     ensure!(

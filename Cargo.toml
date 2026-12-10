@@ -93,4 +93,4 @@ solana-program = "3.0"
 
 [patch.crates-io]
 # The Engine ledger decoder uses the fork's MagicBlock transaction size limit.
-agave-transaction-view = { git = "https://github.com/magicblock-labs/magicblock-engine.git", tag = "0.28.0" }
+agave-transaction-view = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "0fb9379f3c86905f802e0630a04cc1516e0038e9" }

@@ -23,7 +23,7 @@ pub const TRANSACTIONS: &str = "engine_ledger_transactions";
 pub(super) const BLOCKS: &str = "engine_ledger_blocks";
 const STATE_MISMATCHES: &str = "engine_replicator_client_state_mismatches";
 const CLIENT_SNAPSHOTS: &str =
-    r#"engine_replicator_operation_duration_micros_count{op="client_stage_snapshot"}"#;
+    r#"engine_replicator_operation_duration_seconds_count{op="client_stage_snapshot"}"#;
 
 pub async fn leader_metric(topology: &ReplicatedTopology, name: &str) -> Result<f64> {
     let metrics = topology.leader().scrape_metrics().await?;

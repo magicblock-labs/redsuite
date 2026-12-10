@@ -373,17 +373,17 @@ async fn scrape(er: &ErCtx) -> Option<BTreeMap<String, f64>> {
         .into_iter()
         .filter(|(name, value)| {
             value.is_finite()
-                && (name.starts_with("engine_keeper_subscription_slow_consumer_disconnects")
-                    || name.starts_with("engine_ledger_operation_duration_micros_count")
-                    || name.starts_with("engine_ledger_operation_duration_micros_sum")
-                    || name.starts_with("engine_keeper_operation_duration_micros_count")
-                    || name.starts_with("engine_keeper_operation_duration_micros_sum")
+                && (name.starts_with("engine_keeper_subscription_slow_consumer_disconnects_total")
+                    || name.starts_with("engine_ledger_operation_duration_seconds_count")
+                    || name.starts_with("engine_ledger_operation_duration_seconds_sum")
+                    || name.starts_with("engine_keeper_operation_duration_seconds_count")
+                    || name.starts_with("engine_keeper_operation_duration_seconds_sum")
                     || name.starts_with("engine_processor_blocked_transactions")
                     || matches!(
                         name.as_str(),
                         "engine_ledger_transactions"
                             | "engine_ledger_blocks"
-                            | "engine_ledger_superblocks"
+                            | "engine_ledger_active_superblock_id"
                             | "engine_ledger_pending_transactions"
                     ))
         })

@@ -14,7 +14,7 @@ use tracing::debug;
 const SUBSCRIPTIONS: usize = 256;
 const MAX_WRITES: usize = 256;
 const DISCONNECTS: &str =
-    r#"engine_keeper_subscription_slow_consumer_disconnects{subscription="accounts"}"#;
+    r#"engine_keeper_subscription_slow_consumer_disconnects_total{subscription="accounts"}"#;
 
 signal_scenario!(SlowSubscriberSignals, slow_subscriber);
 
