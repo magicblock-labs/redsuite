@@ -281,19 +281,6 @@ impl PrivateEr {
     }
 }
 
-// On a fresh stack generation the shared ER creates the magic fee vault in a
-// startup-background task. A private ER that boots before the vault is on
-// base races that init, loses with "Invalid account owner", and exits.
-async fn await_magic_fee_vault(base: &BaseCtx, identity: &Pubkey) -> Result<()> {
-    let vault = crate::dlp::magic_fee_vault_pda(identity);
-    base.await_account(&vault, |account| {
-        ensure!(account.owner == crate::dlp::dlp_id());
-        Ok(())
-    })
-    .await
-    .map(|_| ())
-}
-
 pub async fn private_er(base: &BaseCtx, options: ErOptions) -> Result<PrivateEr> {
     let allowed_followers = (0..options.followers)
         .map(|index| {
@@ -305,7 +292,6 @@ pub async fn private_er(base: &BaseCtx, options: ErOptions) -> Result<PrivateEr>
     fs::create_dir_all(&dir)?;
     let er_bin = config::er_bin_path()?;
     let er_identity = identity::identity_for_label(&options.label)?;
-    identity::ensure_identity_funded(base, &er_identity.pubkey()).await?;
 
     let mut ports = PortLease::default();
     let (rpc_port, ws_port) = ports.pair()?;
@@ -314,7 +300,6 @@ pub async fn private_er(base: &BaseCtx, options: ErOptions) -> Result<PrivateEr>
     let storage = Storage::new(dir.join(format!("er-{}", options.label)));
     storage.clear()?;
     let log = dir.join(format!("er-{}.log", options.label));
-    let identity_pubkey = er_identity.pubkey();
     let role = if allowed_followers.is_empty() { "private-er" } else { "leader" };
     let endpoints = match options.base_endpoints {
         Some(endpoints) => endpoints,
@@ -336,9 +321,20 @@ pub async fn private_er(base: &BaseCtx, options: ErOptions) -> Result<PrivateEr>
             options.settings,
         )?,
     };
+    let identity_pubkey = plan.params.engine.authority.local.pubkey();
+    identity::ensure_identity_funded(base, &identity_pubkey).await?;
+    plan.write_config()?;
+    if base.config().environment.is_none() {
+        plan.provision_local().await.with_context(|| {
+            format!(
+                "provisioning leader `{}` ({identity_pubkey})",
+                options.label
+            )
+        })?;
+    }
     debug!(%options.label, log = %log.display(), "starting rollup");
     ports.release();
-    let child = plan.spawn(&log)?;
+    let child = plan.spawn_prepared(&log)?;
     let (bin_version, bin_fingerprint) = report::binary_provenance(&plan.bin);
     let launch = LaunchRecord {
         label: options.label,
@@ -371,8 +367,6 @@ pub async fn private_er(base: &BaseCtx, options: ErOptions) -> Result<PrivateEr>
     .await
     .map_err(|error| ports.failure(error.context(format!("private ER `{}`", proc.label()))));
     ready?;
-    await_magic_fee_vault(base, &identity_pubkey).await?;
-
     let ctx = ErCtx::new(
         er_api.url().clone(),
         format!("ws://127.0.0.1:{ws_port}").parse()?,

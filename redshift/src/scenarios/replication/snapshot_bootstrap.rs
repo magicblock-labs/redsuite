@@ -63,14 +63,7 @@ pub struct SnapshotBootstrap {
 
 impl Scenario for SnapshotBootstrap {
     async fn setup(base: Rc<BaseCtx>, er: ErCtx, _: ()) -> Result<Self> {
-        let cli = env::var_os("MAGICBLOCK_BIN")
-            .map(PathBuf::from)
-            .unwrap_or(topology::er_bin_path()?.with_file_name("magicblock"));
-        ensure!(
-            cli.is_file(),
-            "magicblock CLI missing at {}; build it beside the validator or set MAGICBLOCK_BIN",
-            cli.display()
-        );
+        let cli = topology::find_magicblock_bin(&topology::er_bin_path()?)?;
         Ok(Self {
             fixture: Runtime::new(base, er).await?,
             cli,

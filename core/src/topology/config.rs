@@ -18,7 +18,7 @@ use pubkey::Pubkey;
 use serde::Serialize;
 use signer::Signer;
 use tracing::warn;
-use url::Url;
+use url::{Host, Url};
 
 use super::{process, state::Storage};
 use crate::{catalog::Fixture, BaseCtx, ChainCtx, Result};
@@ -165,6 +165,16 @@ pub fn er_bin_path() -> Result<PathBuf> {
     which(ER_BIN).with_context(|| {
         format!("{ER_BIN} not found — set {ER_BIN_ENV} to the built binary or put it on PATH")
     })
+}
+
+pub fn find_magicblock_bin(er: &Path) -> Result<PathBuf> {
+    let path = explicit_bin("MAGICBLOCK_BIN")?.unwrap_or_else(|| er.with_file_name("magicblock"));
+    ensure!(
+        path.is_file(),
+        "magicblock CLI missing at {}; build it beside the validator or set MAGICBLOCK_BIN",
+        path.display()
+    );
+    Ok(path)
 }
 
 // The verifier ships beside the ER binary in the validator build tree; an
@@ -428,30 +438,75 @@ pub(super) type ErPlan = Plan<LeaderParams>;
 pub(super) type VerifierPlan = Plan<VerifierParams>;
 
 impl<P: Serialize> Plan<P> {
-    pub(super) fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.bin);
-        cmd.arg(&self.config_path);
-        for (key, _) in env::vars_os() {
-            if key.to_string_lossy().starts_with("MBV_") {
-                cmd.env_remove(&key);
-            }
-        }
-        if env::var_os("RUST_LOG").is_none() {
-            cmd.env("RUST_LOG", "info");
-        }
-        cmd
-    }
-
-    pub(super) fn spawn(&self, log: &Path) -> Result<Child> {
+    pub(super) fn write_config(&self) -> Result<()> {
         if let Some(dir) = self.config_path.parent() {
             fs::create_dir_all(dir)?;
         }
         fs::write(&self.config_path, toml::to_string(&self.params)?)?;
-        process::spawn_child(self.command(), log)
+        Ok(())
+    }
+
+    pub(super) fn spawn(&self, log: &Path) -> Result<Child> {
+        self.write_config()?;
+        self.spawn_prepared(log)
+    }
+
+    pub(super) fn spawn_prepared(&self, log: &Path) -> Result<Child> {
+        let mut cmd = managed_command(&self.bin);
+        cmd.arg(&self.config_path);
+        process::spawn_child(cmd, log)
     }
 }
 
+fn managed_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    for (key, _) in env::vars_os() {
+        if key.to_string_lossy().to_ascii_uppercase().starts_with("MBV_") {
+            cmd.env_remove(&key);
+        }
+    }
+    if env::var_os("RUST_LOG").is_none() {
+        cmd.env("RUST_LOG", "info");
+    }
+    cmd
+}
+
 impl ErPlan {
+    pub(super) async fn provision_local(&self) -> Result<()> {
+        let rpc = Url::parse(self.params.rpc_url()).context("invalid leader base RPC")?;
+        let local = match rpc.host() {
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        };
+        ensure!(
+            local,
+            "automatic leader provisioning requires a loopback base RPC"
+        );
+
+        let bin = find_magicblock_bin(&self.bin)?;
+        let mut command = tokio::process::Command::from(managed_command(&bin));
+        let output = tokio::time::timeout(
+            ER_READY_TIMEOUT,
+            command
+                .arg("setup-validator")
+                .arg("--config")
+                .arg(&self.config_path)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .context("validator setup timed out")?
+        .context("failed to run magicblock setup-validator")?;
+        ensure!(
+            output.status.success(),
+            "magicblock setup-validator exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(())
+    }
+
     pub(super) fn replication_port(&self) -> u16 {
         self.params.engine.replication.bind_address.port()
     }
