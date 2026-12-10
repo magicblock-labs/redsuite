@@ -5,12 +5,12 @@ use delegation_program_interface::{
     self as dpi, CommitInlineArgs, CommitPayloadKind, CommitStagedArgs, WriteBufferArgs,
 };
 use dpi::instruction::CommitManyEntry;
-use instruction::Instruction;
+use instruction::{AccountMeta, Instruction};
 use keypair::Keypair;
 use message::{v0, AddressLookupTableAccount, VersionedMessage};
 use redsuite_core::{
     api::{transaction_logs, transaction_meta},
-    programs::{CellHeader, CellId, REDSHIFT},
+    programs::{CellHeader, CellId, FixtureInstruction, REDSHIFT},
     random, BaseCtx, ChainCtx, PrivateErScenario, Result,
 };
 use signer::Signer;
@@ -21,12 +21,14 @@ use transaction::versioned::VersionedTransaction;
 
 use super::v2::print_base_logs;
 
-const BATCH_SIZES: [usize; 5] = [1, 5, 10, 16, 20];
-const BATCH_PAYLOAD_SIZES: [BatchPayloadSize; 2] =
-    [BatchPayloadSize::Total(8 * 1024), BatchPayloadSize::PerAccount(128)];
+const BATCH_CASES: [(BatchPayloadSize, &[usize]); 2] = [
+    (BatchPayloadSize::Total(8 * 1024), &[1, 5, 10, 20]),
+    (BatchPayloadSize::PerAccount(128), &[16]),
+];
 const COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
 const LOOKUP_TABLE_EXTEND_SIZE: usize = 20;
-const CU_LABEL_WIDTH: usize = 24;
+const CU_LABEL_WIDTH: usize = 30;
+const WRITE_CHUNK_SIZE: usize = 800;
 
 pub struct DlpV2BatchDelegate {
     base: Rc<BaseCtx>,
@@ -69,7 +71,6 @@ impl BatchPayloadSize {
 
 struct DelegationBatch {
     count: usize,
-    payload_size: BatchPayloadSize,
     payload_case: usize,
     ids: Vec<CellId>,
     instruction: Instruction,
@@ -109,9 +110,9 @@ impl PrivateErScenario for DlpV2BatchDelegate {
 
     async fn run(self) -> Result<()> {
         let mut next_index = 0_u64;
-        let mut batches = Vec::with_capacity(BATCH_SIZES.len() * BATCH_PAYLOAD_SIZES.len());
-        for (payload_case, payload_size) in BATCH_PAYLOAD_SIZES.into_iter().enumerate() {
-            for count in BATCH_SIZES {
+        let mut batches = Vec::new();
+        for (payload_case, (payload_size, counts)) in BATCH_CASES.into_iter().enumerate() {
+            for &count in counts {
                 let ids: Vec<_> = (next_index..next_index + count as u64)
                     .map(|index| CellId::new(self.payer.pubkey(), index))
                     .collect();
@@ -125,7 +126,6 @@ impl PrivateErScenario for DlpV2BatchDelegate {
                 }
                 batches.push(DelegationBatch {
                     count,
-                    payload_size,
                     payload_case,
                     ids: ids.clone(),
                     instruction: REDSHIFT.delegate_v2_many(self.payer.pubkey(), &ids, self.cluster),
@@ -133,8 +133,8 @@ impl PrivateErScenario for DlpV2BatchDelegate {
             }
         }
 
-        let mut lookup_tables = Vec::with_capacity(BATCH_PAYLOAD_SIZES.len());
-        for payload_case in 0..BATCH_PAYLOAD_SIZES.len() {
+        let mut lookup_tables = Vec::with_capacity(BATCH_CASES.len());
+        for payload_case in 0..BATCH_CASES.len() {
             let mut addresses = batches
                 .iter()
                 .filter(|batch| batch.payload_case == payload_case)
@@ -179,14 +179,15 @@ impl PrivateErScenario for DlpV2BatchDelegate {
 
         for batch in batches {
             let count = batch.count;
-            let description = batch.payload_size.description(count);
+            let (payload_size, _) = BATCH_CASES[batch.payload_case];
+            let description = payload_size.description(count);
             eprintln!(
                 "{count} {}: {description}",
                 if count == 1 { "account" } else { "accounts" }
             );
             let lookup_table = &lookup_tables[batch.payload_case];
 
-            let instructions = [compute_unit_limit(), batch.instruction];
+            let instructions = [compute_unit_limit(), batch.instruction.clone()];
             let message = v0::Message::try_compile(
                 &self.payer.pubkey(),
                 &instructions,
@@ -223,7 +224,7 @@ impl PrivateErScenario for DlpV2BatchDelegate {
                 .await;
                 return Err(error.into());
             }
-            self.print_batch_cu("DelegateInline", signature, 1, count).await?;
+            self.print_batch_cu("DelegateInline", signature, 1, count, None).await?;
 
             let source_buffer = sdk::delegation::delegation_buffer_pda(
                 &REDSHIFT.id(),
@@ -248,8 +249,11 @@ impl PrivateErScenario for DlpV2BatchDelegate {
                 "source buffer was not closed"
             );
 
-            self.compare_commits(count, batch.payload_case, &batch.ids, lookup_table)
-                .await?;
+            self.compare_commits(&batch, lookup_table, 1, CommitPayloadKind::Diff).await?;
+            if count == 16 {
+                self.compare_commits(&batch, lookup_table, 5, CommitPayloadKind::FullData)
+                    .await?;
+            }
             eprintln!();
         }
         Ok(())
@@ -259,12 +263,13 @@ impl PrivateErScenario for DlpV2BatchDelegate {
 impl DlpV2BatchDelegate {
     async fn compare_commits(
         &self,
-        count: usize,
-        payload_case: usize,
-        ids: &[CellId],
+        batch: &DelegationBatch,
         lookup_table: &AddressLookupTableAccount,
+        first_seq: u32,
+        kind: CommitPayloadKind,
     ) -> Result<()> {
-        let updates = self.commit_updates(ids, 1).await?;
+        let count = batch.count;
+        let updates = self.commit_updates(&batch.ids, kind).await?;
         let instructions = updates
             .iter()
             .map(|update| {
@@ -273,44 +278,98 @@ impl DlpV2BatchDelegate {
                     self.cluster,
                     update.account,
                     CommitInlineArgs {
-                        commit_seq: 1,
+                        commit_seq: first_seq,
                         allow_undelegation: false,
-                        payload_kind: CommitPayloadKind::Diff.value(),
+                        payload_kind: kind.value(),
                         payload: update.payload.clone(),
                     },
                 )
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let label = format!("CommitInline × {count} ({kind:?})");
         let signature = self
-            .submit_commit_transaction(
-                &format!("repeated CommitInline for {count} accounts"),
-                instructions,
-                lookup_table,
-            )
+            .submit_inline_commits(&label, batch, first_seq, instructions, lookup_table)
             .await?;
-        self.print_batch_cu(&format!("CommitInline × {count}"), signature, count, count)
+        self.print_batch_cu(&label, signature, count, count, Some((kind, &updates)))
             .await?;
         self.assert_updates(&updates).await?;
 
-        let updates = self.commit_updates(ids, 2).await?;
-        let entries = commit_many_entries(&updates, 2);
+        let commit_seq = first_seq + 1;
+        let updates = self.commit_updates(&batch.ids, kind).await?;
+        let entries = commit_many_entries(&updates, commit_seq, kind);
+        let instruction =
+            dpi::instruction::commit_many_inline(self.validator.pubkey(), self.cluster, &entries)?;
+        let label = format!("CommitManyInline ({kind:?})");
         let signature = self
-            .submit_commit_transaction(
-                &format!("CommitManyInline for {count} accounts"),
-                vec![dpi::instruction::commit_many_inline(
-                    self.validator.pubkey(),
-                    self.cluster,
-                    &entries,
-                )?],
-                lookup_table,
-            )
+            .submit_inline_commits(&label, batch, commit_seq, vec![instruction], lookup_table)
             .await?;
-        self.print_batch_cu("CommitManyInline", signature, 1, count).await?;
+        self.print_batch_cu(&label, signature, 1, count, Some((kind, &updates))).await?;
         self.assert_updates(&updates).await?;
 
-        let updates = self.commit_updates(ids, 3).await?;
+        self.compare_staged_commits(
+            &batch.ids,
+            batch.payload_case,
+            lookup_table,
+            first_seq + 2,
+            kind,
+        )
+        .await
+    }
+
+    async fn submit_inline_commits(
+        &self,
+        label: &str,
+        batch: &DelegationBatch,
+        seq: u32,
+        mut instructions: Vec<Instruction>,
+        lookup_table: &AddressLookupTableAccount,
+    ) -> Result<signature::Signature> {
+        // Sixteen full account images exceed a transaction packet. Use the same CPI
+        // for both encodings so each row measures the actual inline DLP instructions.
+        if batch.count == 16 {
+            let buffer_id = batch_buffer_id(batch.count, batch.payload_case);
+            let buffer = dpi::payload_buffer_pda(&self.validator.pubkey(), &buffer_id);
+            let mut bytes = Vec::new();
+            for ix in &mut instructions {
+                let start = dpi::PayloadBuffer::OFFSET_PAYLOAD_BYTES + bytes.len();
+                bytes.extend_from_slice(&ix.data);
+                let end = dpi::PayloadBuffer::OFFSET_PAYLOAD_BYTES + bytes.len();
+                ix.data = FixtureInstruction::InvokeInlineCommit {
+                    start: start.try_into()?,
+                    end: end.try_into()?,
+                }
+                .into_data();
+                ix.accounts.splice(
+                    0..0,
+                    [
+                        AccountMeta::new_readonly(buffer, false),
+                        AccountMeta::new_readonly(ix.program_id, false),
+                    ],
+                );
+                ix.program_id = REDSHIFT.id();
+            }
+            self.upload_payload(buffer_id, seq.into(), &bytes).await?;
+        }
+        self.submit_commit_transaction(label, instructions, lookup_table).await
+    }
+
+    async fn compare_staged_commits(
+        &self,
+        ids: &[CellId],
+        payload_case: usize,
+        lookup_table: &AddressLookupTableAccount,
+        commit_seq: u32,
+        payload_kind: CommitPayloadKind,
+    ) -> Result<()> {
+        let count = ids.len();
+        let updates = self.commit_updates(ids, payload_kind).await?;
         for update in &updates {
-            self.upload_payload(update.account.to_bytes(), 3, &update.payload).await?;
+            self.upload_payload(
+                update.account.to_bytes(),
+                commit_seq.into(),
+                &update.payload,
+            )
+            .await?;
         }
         let instructions = updates
             .iter()
@@ -321,10 +380,10 @@ impl DlpV2BatchDelegate {
                     update.account,
                     dpi::payload_buffer_pda(&self.validator.pubkey(), &update.account.to_bytes()),
                     CommitStagedArgs {
-                        commit_seq: 3,
-                        payload_generation: 3,
+                        commit_seq,
+                        payload_generation: commit_seq.into(),
                         allow_undelegation: false,
-                        payload_kind: CommitPayloadKind::Diff.value(),
+                        payload_kind: payload_kind.value(),
                     },
                 )
             })
@@ -336,22 +395,29 @@ impl DlpV2BatchDelegate {
                 lookup_table,
             )
             .await?;
-        self.print_batch_cu(&format!("CommitStaged × {count}"), signature, count, count)
-            .await?;
+        self.print_batch_cu(
+            &format!("CommitStaged × {count} ({payload_kind:?})"),
+            signature,
+            count,
+            count,
+            Some((payload_kind, &updates)),
+        )
+        .await?;
         self.assert_updates(&updates).await?;
 
-        let updates = self.commit_updates(ids, 4).await?;
-        let entries = commit_many_entries(&updates, 4);
+        let commit_seq = commit_seq + 1;
+        let updates = self.commit_updates(ids, payload_kind).await?;
+        let entries = commit_many_entries(&updates, commit_seq, payload_kind);
         let buffer_id = batch_buffer_id(count, payload_case);
         let payload_buffer = dpi::payload_buffer_pda(&self.validator.pubkey(), &buffer_id);
         let commit = dpi::instruction::commit_many_staged(
             self.validator.pubkey(),
             self.cluster,
             payload_buffer,
-            4,
+            commit_seq.into(),
             &entries,
         )?;
-        self.upload_payload(buffer_id, 4, &commit.payload).await?;
+        self.upload_payload(buffer_id, commit_seq.into(), &commit.payload).await?;
         let signature = self
             .submit_commit_transaction(
                 &format!("CommitManyStaged for {count} accounts"),
@@ -359,11 +425,22 @@ impl DlpV2BatchDelegate {
                 lookup_table,
             )
             .await?;
-        self.print_batch_cu("CommitManyStaged", signature, 1, count).await?;
+        self.print_batch_cu(
+            &format!("CommitManyStaged ({payload_kind:?})"),
+            signature,
+            1,
+            count,
+            Some((payload_kind, &updates)),
+        )
+        .await?;
         self.assert_updates(&updates).await
     }
 
-    async fn commit_updates(&self, ids: &[CellId], round: u32) -> Result<Vec<CommitUpdate>> {
+    async fn commit_updates(
+        &self,
+        ids: &[CellId],
+        payload_kind: CommitPayloadKind,
+    ) -> Result<Vec<CommitUpdate>> {
         let mut updates = Vec::with_capacity(ids.len());
         for (index, id) in ids.iter().enumerate() {
             let account = REDSHIFT.pda(*id).0;
@@ -371,10 +448,19 @@ impl DlpV2BatchDelegate {
                 self.base.account(&account).await?.context("delegated account missing")?;
             ensure!(current.data.len() >= size_of::<u64>());
             let mut expected_data = current.data.clone();
-            let marker = ((u64::from(round) << 32) | index as u64).to_le_bytes();
-            let offset = expected_data.len() - marker.len();
-            expected_data[offset..].copy_from_slice(&marker);
-            let payload = dpi::diff::compute_diff(&current.data, &expected_data).to_vec();
+            // Toggle the same bits each round. Both encodings start from identical
+            // bytes and apply the same change for each of the four comparisons.
+            let mask = ((1_u64 << 32) | index as u64).to_le_bytes();
+            let offset = expected_data.len() - mask.len();
+            for (byte, mask) in expected_data[offset..].iter_mut().zip(mask) {
+                *byte ^= mask;
+            }
+            let payload = match payload_kind {
+                CommitPayloadKind::Diff => {
+                    dpi::diff::compute_diff(&current.data, &expected_data).to_vec()
+                }
+                CommitPayloadKind::FullData => expected_data.clone(),
+            };
             updates.push(CommitUpdate { account, payload, expected_data });
         }
         Ok(updates)
@@ -401,23 +487,26 @@ impl DlpV2BatchDelegate {
         generation: u64,
         payload: &[u8],
     ) -> Result<()> {
-        self.base
-            .submit_and_confirm_with(
-                &self.payer,
-                &[&self.validator],
-                &[dpi::instruction::write_buffer(
-                    self.payer.pubkey(),
-                    self.validator.pubkey(),
-                    WriteBufferArgs {
-                        buffer_id,
-                        generation,
-                        total_len: payload.len() as u32,
-                        offset: 0,
-                        chunk: payload.to_vec(),
-                    },
-                )],
-            )
-            .await?;
+        for offset in (0..payload.len().max(1)).step_by(WRITE_CHUNK_SIZE) {
+            let end = (offset + WRITE_CHUNK_SIZE).min(payload.len());
+            self.base
+                .submit_and_confirm_with(
+                    &self.payer,
+                    &[&self.validator],
+                    &[dpi::instruction::write_buffer(
+                        self.payer.pubkey(),
+                        self.validator.pubkey(),
+                        WriteBufferArgs {
+                            buffer_id,
+                            generation,
+                            total_len: payload.len() as u32,
+                            offset: offset as u32,
+                            chunk: payload[offset..end].to_vec(),
+                        },
+                    )],
+                )
+                .await?;
+        }
         Ok(())
     }
 
@@ -454,6 +543,7 @@ impl DlpV2BatchDelegate {
         signature: signature::Signature,
         expected_invocations: usize,
         account_count: usize,
+        commit: Option<(CommitPayloadKind, &[CommitUpdate])>,
     ) -> Result<()> {
         let transaction = self.base.api().await_transaction(&signature).await?;
         let prefix = format!("Program {} consumed ", dpi::id());
@@ -471,8 +561,23 @@ impl DlpV2BatchDelegate {
             consumed.len()
         );
         let total = consumed.iter().sum::<u64>();
+        let mut diff_column = String::new();
+        if let Some((CommitPayloadKind::Diff, updates)) = commit {
+            let mut segments = 0;
+            let mut bytes = 0;
+            for update in updates {
+                segments += dpi::diff::DiffSet::try_new(&update.payload)?.segments_count();
+                bytes += update.payload.len();
+            }
+            diff_column = format!(
+                "  diff segments: {segments:>2} total  {:>4.2}/account  \
+                 encoded bytes: {bytes:>3} total  {:>5.2}/account",
+                segments as f64 / account_count as f64,
+                bytes as f64 / account_count as f64,
+            );
+        }
         eprintln!(
-            "  {label:<CU_LABEL_WIDTH$} {total:>6} CU total  {:>5} CU/account",
+            "  {label:<CU_LABEL_WIDTH$} {total:>6} CU total  {:>5} CU/account{diff_column}",
             total / account_count as u64
         );
         Ok(())
@@ -482,6 +587,7 @@ impl DlpV2BatchDelegate {
 fn commit_many_entries<'a>(
     updates: &'a [CommitUpdate],
     commit_seq: u32,
+    payload_kind: CommitPayloadKind,
 ) -> Vec<CommitManyEntry<'a>> {
     updates
         .iter()
@@ -489,7 +595,7 @@ fn commit_many_entries<'a>(
             delegated_account: update.account,
             commit_seq,
             allow_undelegation: false,
-            payload_kind: CommitPayloadKind::Diff,
+            payload_kind,
             payload: &update.payload,
         })
         .collect()
