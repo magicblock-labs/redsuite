@@ -409,14 +409,8 @@ impl<'a> IntentFixture<'a> {
     async fn rent_failures(&self) -> Result<f64> {
         let metrics = self.er.scrape_metrics().await?;
         Ok(metrics
-            .0
-            .iter()
-            .filter(|(key, _)| {
-                key.starts_with("mbv_committor_failed_intents_count{")
-                    && key.contains("insufficient_funds_for_rent")
-            })
-            .map(|(_, count)| count)
-            .sum())
+            .get(r#"mbv_committor_failed_intents_total{error="insufficient_funds_for_rent"}"#)
+            .unwrap_or_default())
     }
 
     /// A landed rent rejection fails the intent at once: one base attempt, no retry.

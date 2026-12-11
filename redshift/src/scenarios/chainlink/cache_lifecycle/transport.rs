@@ -42,9 +42,9 @@ impl CacheLifecycle {
             async || {
                 let metrics = er.scrape_metrics().await?;
                 let both =
-                    metrics.get("engine_chainsync_coverage{coverage=\"both\"}").unwrap_or_default();
+                    metrics.get(r#"mbv_chainsync_coverage{coverage="both"}"#).unwrap_or_default();
                 let ws_only = metrics
-                    .get("engine_chainsync_coverage{coverage=\"ws_only\"}")
+                    .get(r#"mbv_chainsync_coverage{coverage="ws_only"}"#)
                     .unwrap_or_default();
                 ensure!(
                     both >= cloned.len() as f64 && ws_only == 0.0,
