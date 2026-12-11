@@ -437,6 +437,7 @@ impl<'a> IntentFixture<'a> {
             )
             .await?;
         self.er.await_delegated(&cell, "local delegation").await?;
+        self.delegate_payer(&payer).await?;
 
         let destination = Keypair::new().pubkey();
         let transfer = REDSHIFT
