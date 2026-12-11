@@ -6,9 +6,8 @@ use super::{
 };
 use crate::{ACCOUNT_OWNERS, ACCOUNT_SPACE, PAYER_LAMPORTS};
 use anyhow::{ensure, Context};
-use pubkey::Pubkey;
 use redsuite_core::{
-    netfault::{Faults, Selector, Transport},
+    netfault::{Faults, Selector},
     programs::REDLINE,
     BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
@@ -37,17 +36,19 @@ impl Scenario for WsReconnect {
         let key = cells.create(ACCOUNT_SPACE, validator, 0).await?;
         let keys = &[key];
 
-        let subscribe = Selector::method("accountSubscribe").ws();
-        let initial = self.faults.observe(subscribe.clone().subscription_ack().account(&key));
+        self.faults.trace_ws_account(&key);
         delegate_cells(&self.base, &funder, validator, 0..1).await?;
         er.cells(REDLINE, &payer).write(ER_WRITE, keys).await?;
-        let settlement = hold_undelegation(er, &self.faults, &funder, keys, TIMEOUT).await?;
-        initial.wait_hit(TIMEOUT).await.context("establish protected WebSocket watch")?;
-        initial.remove();
+        let settlement = hold_undelegation(er, &self.faults, &funder, keys, TIMEOUT)
+            .await
+            .context("hold undelegation settlement")?;
         let protected = er.local_accounts(&ACCOUNT_OWNERS, keys).await?;
         check_value(&protected, ER_WRITE)?;
 
-        reconnect(&self.faults, subscribe, &key).await?;
+        self.faults
+            .reconnect_ws_account(&key, TIMEOUT)
+            .await
+            .context("reconnect while undelegation is held")?;
         ensure!(
             er.local_accounts(&ACCOUNT_OWNERS, keys).await? == protected,
             "replay changed the protected image"
@@ -77,26 +78,6 @@ impl Scenario for WsReconnect {
             BASE_REFRESH,
         )
         .await?;
-        self.faults.reset().await
+        Ok(())
     }
-}
-
-async fn reconnect(faults: &Faults, subscribe: Selector, key: &Pubkey) -> Result<()> {
-    let request = faults.observe(subscribe.clone().request().account(key));
-    let reply = faults.observe(subscribe.clone().response().account(key));
-    let ack = subscribe.subscription_ack();
-    let replay = faults.observe(ack.clone());
-    let restored = faults.observe(ack.account(key));
-    faults.disconnect(Transport::Ws);
-    let result = restored.wait_hit(TIMEOUT).await.with_context(|| {
-        let last_ack = replay.last_hit().map(|time| time.elapsed());
-        format!(
-            "replay for {key}: requests={}, replies={}, total successful replies={}, last ack age={last_ack:?}",
-            request.hits(), reply.hits(), replay.hits(),
-        )
-    });
-    for observation in [request, reply, replay, restored] {
-        observation.remove();
-    }
-    result
 }

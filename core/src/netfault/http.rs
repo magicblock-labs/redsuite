@@ -23,7 +23,9 @@ pub(super) async fn accept(listener: TcpListener, upstream: Url, client: Client,
             client.clone(),
             shared.clone(),
         ));
-        shared.borrow_mut().track(Transport::Http, handle);
+        let mut runtime = shared.borrow_mut();
+        runtime.http.retain(|handle| !handle.is_finished());
+        runtime.http.push(handle);
     }
 }
 

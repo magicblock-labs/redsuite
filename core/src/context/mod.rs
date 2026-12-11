@@ -280,11 +280,8 @@ impl ErCtx {
         Ok(slot.get_or_init(|| faults).clone())
     }
 
-    pub(crate) async fn reset_faults(&self) -> Result<()> {
-        match self.faults.as_deref().and_then(OnceCell::get) {
-            Some(faults) => faults.reset().await,
-            None => Ok(()),
-        }
+    pub(crate) fn active_faults(&self) -> Option<&Faults> {
+        self.faults.as_deref().and_then(OnceCell::get).map(Rc::as_ref)
     }
 
     pub async fn restart(&self, config: RestartConfig) -> Result<RestartOutcome> {
