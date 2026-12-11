@@ -6,9 +6,7 @@ body:
   - type: markdown
     attributes:
       value: >-
-        Title: the completed outcome in sentence case, without a category prefix
-        or terminal punctuation.
-        Example: `Full Rust CI workflow`
+        Title: the intended outcome.
   - type: textarea
     id: scope
     attributes:

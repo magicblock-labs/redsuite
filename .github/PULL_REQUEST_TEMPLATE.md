@@ -7,8 +7,10 @@ Example: `refactor: simpler error handling`
 ## What changed
 <!-- What changed relative to the immediate parent, and why. Explanatory prose, not instructions. -->
 
-<!-- Dedicated issue completed by this PR, when applicable. -->
-Closes #ISSUE
+<!--
+Relevant existing issues, when applicable: `Closes #<issue>` for issues completed
+by this PR, or `Related to #<issue>` otherwise. Issue links are optional.
+-->
 
 <!--
 Impact and Reviewer notes are optional: relevant, non-obvious information only,
