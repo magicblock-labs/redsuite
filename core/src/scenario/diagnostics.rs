@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     io,
     path::Path,
@@ -8,11 +9,31 @@ use tracing::{debug, enabled, info, Level};
 
 use crate::{
     logging::{read_log_tail, strip_ansi},
+    netfault::Faults,
     resources::LaunchRecord,
 };
 
 const MAX_LINES: usize = 8;
 const MAX_LINE_BYTES: usize = 2048;
+
+pub(super) fn emit_faults(faults: &Faults, log: Option<&Path>) {
+    let timeline = faults.timeline();
+    for event in &timeline.entries {
+        info!(%event, "fault timeline");
+    }
+    let Some(content) = log.and_then(|path| read_log_tail(path).ok()) else {
+        return;
+    };
+    let mut recent = diagnostic_lines(&content).rev();
+    let targeted = timeline
+        .account
+        .as_deref()
+        .and_then(|account| recent.clone().find(|line| line.contains(account)));
+    if let Some(line) = targeted.or_else(|| recent.next()) {
+        let text = excerpt(line);
+        info!(validator_line = %text, "recent validator diagnostic");
+    }
+}
 
 /// Recent context for a failure; shared logs may include earlier scenarios.
 pub(super) fn emit(shared: Option<&Path>, launches: &[LaunchRecord]) {
@@ -43,20 +64,11 @@ pub(super) fn emit(shared: Option<&Path>, launches: &[LaunchRecord]) {
                     continue;
                 }
             };
-            for line in content.lines() {
-                let text = strip_ansi(line);
-                if !is_diagnostic(&text) {
-                    continue;
-                }
-                let mut text = text.into_owned();
-                if text.len() > MAX_LINE_BYTES {
-                    text.truncate(text.floor_char_boundary(MAX_LINE_BYTES));
-                    text.push_str(" ... [truncated]");
-                }
+            for line in diagnostic_lines(&content) {
                 if entries.len() == MAX_LINES {
                     entries.pop_front();
                 }
-                entries.push_back((previous_boot, text));
+                entries.push_back((previous_boot, excerpt(line).into_owned()));
             }
         }
         for (previous_boot, text) in entries {
@@ -64,6 +76,21 @@ pub(super) fn emit(shared: Option<&Path>, launches: &[LaunchRecord]) {
                 "recent validator log");
         }
     }
+}
+
+fn diagnostic_lines(content: &str) -> impl DoubleEndedIterator<Item = Cow<'_, str>> + Clone {
+    content.lines().map(strip_ansi).filter(|line| is_diagnostic(line))
+}
+
+fn excerpt(line: Cow<'_, str>) -> Cow<'_, str> {
+    if line.len() <= MAX_LINE_BYTES {
+        return line;
+    }
+    format!(
+        "{} ... [truncated]",
+        &line[..line.floor_char_boundary(MAX_LINE_BYTES)]
+    )
+    .into()
 }
 
 fn is_diagnostic(line: &str) -> bool {

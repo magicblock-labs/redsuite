@@ -11,8 +11,9 @@ use anyhow::{ensure, Context};
 use pubkey::Pubkey;
 use signature::Signature;
 use std::{
-    cell::{Cell, RefCell},
-    mem,
+    cell::{Cell, Ref, RefCell},
+    collections::VecDeque,
+    fmt, mem,
     rc::{Rc, Weak},
     time::{Duration, Instant},
 };
@@ -37,14 +38,13 @@ pub enum Stage {
     Notification,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Operation {
     pub transport: Transport,
     pub stage: Stage,
     pub method: String,
     pub signatures: Vec<String>,
     pub accounts: Vec<String>,
-    subscription_ack: bool,
 }
 
 impl Operation {
@@ -64,7 +64,6 @@ pub struct Selector {
     methods: Vec<String>,
     signature: Option<String>,
     account: Option<String>,
-    subscription_ack: bool,
 }
 
 impl Selector {
@@ -104,12 +103,6 @@ impl Selector {
         self
     }
 
-    /// Matches successful WebSocket subscribe replies, not JSON-RPC errors.
-    pub fn subscription_ack(mut self) -> Self {
-        self.subscription_ack = true;
-        self
-    }
-
     pub fn signature(mut self, signature: &Signature) -> Self {
         self.signature = Some(signature.to_string());
         self
@@ -122,7 +115,6 @@ impl Selector {
 
     fn matches(&self, operation: &Operation) -> bool {
         self.transport.is_none_or(|transport| transport == operation.transport)
-            && (!self.subscription_ack || operation.subscription_ack)
             && (self.stages.is_empty() || self.stages.contains(&operation.stage))
             && (self.methods.is_empty() || self.methods.contains(&operation.method))
             && self
@@ -150,15 +142,15 @@ struct Interception {
 #[derive(Default)]
 struct Hits {
     count: Cell<usize>,
-    last: Cell<Option<Instant>>,
     changed: Notify,
 }
 
 impl Hits {
-    fn record(&self) {
-        self.count.set(self.count.get() + 1);
-        self.last.set(Some(Instant::now()));
+    fn record(&self) -> bool {
+        let count = self.count.get() + 1;
+        self.count.set(count);
         self.changed.notify_waiters();
+        count == 1
     }
 }
 
@@ -170,6 +162,18 @@ enum Effect {
     Stall(watch::Sender<()>),
 }
 
+impl Effect {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Observe => "observe",
+            Self::Discard => "discard",
+            Self::Reject(_) => "reject",
+            Self::Rewrite(_) => "rewrite",
+            Self::Stall(_) => "stall",
+        }
+    }
+}
+
 struct Rule {
     selector: Selector,
     effect: Effect,
@@ -179,17 +183,49 @@ struct Rule {
 #[derive(Default)]
 struct Runtime {
     active: Weak<RefCell<State>>,
-    connections: Vec<(Transport, JoinHandle<()>)>,
+    http: Vec<JoinHandle<()>>,
+    ws: ws::Sessions,
 }
 
 impl Runtime {
-    fn track(&mut self, transport: Transport, handle: JoinHandle<()>) {
-        self.connections.retain(|(_, handle)| !handle.is_finished());
-        self.connections.push((transport, handle));
+    fn disconnect(&mut self, transport: Transport, reason: &str) {
+        let scope = self.active.upgrade();
+        let mut state = scope.as_ref().map(|scope| scope.borrow_mut());
+        let timeline = state.as_deref_mut().map(|state| &mut state.timeline);
+        match transport {
+            Transport::Http => {
+                if let Some(timeline) = timeline {
+                    timeline.record(format_args!("{reason}: HTTP"));
+                }
+                for handle in self.http.drain(..) {
+                    handle.abort();
+                }
+            }
+            Transport::Ws => self.ws.disconnect(timeline, reason),
+        }
     }
 }
 
 type Shared = Rc<RefCell<Runtime>>;
+
+pub(crate) struct Timeline {
+    started: Instant,
+    pub(crate) account: Option<String>,
+    pub(crate) entries: VecDeque<String>,
+}
+
+impl Timeline {
+    fn record(&mut self, event: fmt::Arguments<'_>) {
+        const MAX_EVENTS: usize = 32;
+        const MAX_BYTES: usize = 512;
+        if self.entries.len() == MAX_EVENTS {
+            self.entries.pop_front();
+        }
+        let mut entry = format!("+{:.3}s {event}", self.started.elapsed().as_secs_f64());
+        entry.truncate(entry.floor_char_boundary(MAX_BYTES));
+        self.entries.push_back(entry);
+    }
+}
 
 struct State {
     traps: Vec<Interception>,
@@ -200,6 +236,7 @@ struct State {
     sequence: u64,
     reset: watch::Sender<()>,
     drained: Rc<Notify>,
+    timeline: Timeline,
 }
 
 impl State {
@@ -244,7 +281,7 @@ fn gate(shared: &Shared, operation: Operation) -> Gate {
     let Some(scope) = shared.borrow().active.upgrade() else {
         return Gate::Decided(Decision::Release);
     };
-    let mut state = scope.borrow_mut();
+    let state = &mut *scope.borrow_mut();
     state.observed[operation.stage as usize] += 1;
     for rule in &state.rules {
         if matches!(rule.effect, Effect::Observe) && rule.selector.matches(&operation) {
@@ -252,44 +289,69 @@ fn gate(shared: &Shared, operation: Operation) -> Gate {
         }
     }
     // Persistent faults take precedence over one-shot interceptions.
-    let pending =
-        if let Some(rule) = state.rules.iter().find(|rule| {
-            !matches!(rule.effect, Effect::Observe) && rule.selector.matches(&operation)
-        }) {
-            rule.hits.record();
-            match &rule.effect {
-                Effect::Observe => unreachable!("observers never decide"),
-                Effect::Discard => return Gate::Decided(Decision::Discard),
-                Effect::Reject(message) => return Gate::Decided(Decision::Reject(message.clone())),
-                Effect::Rewrite(rewrite) => {
-                    return Gate::Decided(Decision::Rewrite(operation, rewrite.clone()));
-                }
-                Effect::Stall(resume) => Gate::Stalled(resume.subscribe(), Holding(scope.clone())),
+    if let Some(rule) = state
+        .rules
+        .iter()
+        .find(|rule| !matches!(rule.effect, Effect::Observe) && rule.selector.matches(&operation))
+    {
+        if rule.hits.record() {
+            state.timeline.record(format_args!(
+                "fault {} matched {:?} {:?} {}",
+                rule.effect.name(),
+                operation.transport,
+                operation.stage,
+                operation.method
+            ));
+        }
+        return match &rule.effect {
+            Effect::Observe => unreachable!("observers never decide"),
+            Effect::Discard => Gate::Decided(Decision::Discard),
+            Effect::Reject(message) => Gate::Decided(Decision::Reject(message.clone())),
+            Effect::Rewrite(rewrite) => {
+                Gate::Decided(Decision::Rewrite(operation, rewrite.clone()))
             }
-        } else {
-            let Some(index) = state
-                .traps
-                .iter()
-                .position(|trap| trap.deliver.is_some() && trap.selector.matches(&operation))
-            else {
-                return Gate::Decided(Decision::Release);
-            };
-            let (decide, decision) = oneshot::channel();
-            state.sequence += 1;
-            let held = Held {
-                operation,
-                sequence: state.sequence,
-                decide,
-            };
-            let _ = state.traps[index].deliver.take().unwrap().send(held);
-            Gate::Held(decision, state.reset.subscribe(), Holding(scope.clone()))
+            Effect::Stall(resume) => Gate::Stalled(
+                resume.subscribe(),
+                Holding::start(&scope, &mut state.holding),
+            ),
         };
-    state.holding += 1;
-    pending
+    }
+    let Some(deliver) = state.traps.iter_mut().find_map(|trap| {
+        if trap.deliver.is_some() && trap.selector.matches(&operation) {
+            trap.deliver.take()
+        } else {
+            None
+        }
+    }) else {
+        return Gate::Decided(Decision::Release);
+    };
+    let (decide, decision) = oneshot::channel();
+    state.sequence += 1;
+    state.timeline.record(format_args!(
+        "interception #{} matched {:?} {:?} {}",
+        state.sequence, operation.transport, operation.stage, operation.method
+    ));
+    let _ = deliver.send(Held {
+        operation,
+        sequence: state.sequence,
+        decide,
+    });
+    Gate::Held(
+        decision,
+        state.reset.subscribe(),
+        Holding::start(&scope, &mut state.holding),
+    )
 }
 
 // Kept until the released operation has been forwarded, not merely unblocked.
 struct Holding(Rc<RefCell<State>>);
+
+impl Holding {
+    fn start(scope: &Rc<RefCell<State>>, count: &mut usize) -> Self {
+        *count += 1;
+        Self(scope.clone())
+    }
+}
 
 impl Drop for Holding {
     fn drop(&mut self) {
@@ -349,10 +411,6 @@ pub struct RuleHandle {
 impl RuleHandle {
     pub fn hits(&self) -> usize {
         self.hits.count.get()
-    }
-
-    pub fn last_hit(&self) -> Option<Instant> {
-        self.hits.last.get()
     }
 
     pub async fn wait_hit(&self, timeout: Duration) -> Result<()> {
@@ -433,14 +491,11 @@ impl Faults {
     }
 
     pub fn disconnect(&self, transport: Transport) {
-        for (_, handle) in self
-            .runtime
-            .borrow_mut()
-            .connections
-            .extract_if(.., |(kind, _)| *kind == transport)
-        {
-            handle.abort();
-        }
+        self.runtime.borrow_mut().disconnect(transport, "test cut");
+    }
+
+    pub(crate) fn timeline(&self) -> Ref<'_, Timeline> {
+        Ref::map(self.state.borrow(), |state| &state.timeline)
     }
 
     pub fn restore(&self) {
@@ -534,6 +589,11 @@ impl Proxy {
             sequence: 0,
             reset: watch::channel(()).0,
             drained: Rc::default(),
+            timeline: Timeline {
+                started: Instant::now(),
+                account: None,
+                entries: VecDeque::new(),
+            },
         }));
         runtime.active = Rc::downgrade(&state);
         Ok(Faults {
@@ -548,8 +608,8 @@ impl Drop for Proxy {
         for listener in &self.listeners {
             listener.abort();
         }
-        for (_, connection) in self.runtime.borrow_mut().connections.drain(..) {
-            connection.abort();
-        }
+        let mut runtime = self.runtime.borrow_mut();
+        runtime.disconnect(Transport::Http, "teardown");
+        runtime.disconnect(Transport::Ws, "teardown");
     }
 }

@@ -240,6 +240,7 @@ where
         Ok(er) => er.log_path().await,
         Err(_) => None,
     };
+    let fault_log = log.clone();
     execute(
         name,
         fixtures,
@@ -250,7 +251,17 @@ where
         async move |base, er, stage| {
             let er = er.for_scenario();
             let outcome = AssertUnwindSafe(body(base, er.clone(), stage)).catch_unwind().await;
-            let reset = er.reset_faults().await;
+            let mut reset = Ok(());
+            if let Some(faults) = er.active_faults() {
+                let failed = !matches!(&outcome, Ok(Ok(_)));
+                if failed {
+                    diagnostics::emit_faults(faults, fault_log.as_deref());
+                }
+                reset = faults.reset().await;
+                if !failed && reset.is_err() {
+                    diagnostics::emit_faults(faults, fault_log.as_deref());
+                }
+            }
             match outcome {
                 Ok(outcome) => outcome.and_then(|verdict| reset.map(|()| verdict)),
                 Err(panic) => std::panic::resume_unwind(panic),
