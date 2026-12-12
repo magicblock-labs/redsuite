@@ -102,13 +102,14 @@ impl SettlementCloneControls {
     #[instrument(skip_all, err)]
     async fn commit(&self, accounts: &[Pubkey; 2], snapshot: &[u8]) -> Result<()> {
         let [delegated, sibling] = *accounts;
-        let receipt = CommitWatch::new(&self.er, &self.payer.pubkey()).await?;
+        let receipt =
+            CommitWatch::new(self.er.api(), &self.er.identity(), &self.payer.pubkey()).await?;
         let signature = self
             .er
             .cells(REDLINE, &self.payer)
             .settle(1, &accounts[..1], SettlementMode::Commit)
             .await?;
-        let receipt = receipt.check(&self.base, &signature, &accounts[..1], false).await?;
+        let receipt = receipt.check(self.base.api(), &signature, &accounts[..1], false).await?;
         if !receipt.failure_is_duplicate_rejection() {
             ensure!(receipt.payer == Some(self.payer.pubkey()));
             ensure!(!receipt.base_signatures.is_empty());

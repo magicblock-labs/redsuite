@@ -2,18 +2,10 @@ mod args;
 mod catalog;
 mod suite;
 
-use std::{
-    num::NonZeroUsize,
-    process::ExitCode,
-    rc::Rc,
-    sync::{Arc, OnceLock},
-    time::Instant,
-};
+use std::process::ExitCode;
 
-use anyhow::Context;
-use args::{Benchmarks, Checks, Cli, Command};
+use args::{Checks, Cli, Command};
 use clap::Parser;
-use redsuite_core::config::{Environment, ErEndpoints};
 use redsuite_core::{catalog::Family, config::ExecutionConfig, logging, Result};
 use suite::Suite;
 use tokio::{sync::watch, task::LocalSet};
@@ -54,27 +46,23 @@ fn list(family: Family, selections: &[String]) -> Result<()> {
 }
 
 async fn interruptible(
-    run: impl AsyncFnOnce(watch::Receiver<bool>, Arc<OnceLock<Instant>>) -> Result<()>,
+    run: impl AsyncFnOnce(watch::Receiver<bool>) -> Result<ExitCode>,
 ) -> Result<ExitCode> {
     let (stop, receiver) = watch::channel(false);
-    let stop_requested_at = Arc::new(OnceLock::new());
-    let interrupted_at = stop_requested_at.clone();
-    let interrupt = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            interrupted_at.get_or_init(Instant::now);
+    let run = run(receiver);
+    tokio::pin!(run);
+    tokio::select! {
+        biased;
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
             stop.send_replace(true);
+            if let Err(error) = run.await {
+                error!(error = %format_args!("{error:#}"), "interrupted workload failed");
+            }
+            Ok(ExitCode::from(130))
         }
-    });
-    let outcome = run(receiver.clone(), stop_requested_at).await;
-    interrupt.abort();
-    if *receiver.borrow() {
-        if let Err(error) = outcome {
-            error!(error = %format_args!("{error:#}"), "interrupted workload failed");
-        }
-        return Ok(ExitCode::from(130));
+        outcome = &mut run => outcome,
     }
-    outcome?;
-    Ok(ExitCode::SUCCESS)
 }
 
 async fn checks(family: Family, command: Checks) -> Result<()> {
@@ -103,66 +91,13 @@ async fn dispatch(command: Command) -> Result<ExitCode> {
     match command {
         Command::Redshift(command) => checks(Family::Redshift, command).await?,
         Command::Redhat(command) => checks(Family::Redhat, command).await?,
-        Command::Redline(command) => match command {
-            Benchmarks::List { selections } => list(Family::Redline, &selections)?,
-            Benchmarks::Run(args) => {
-                let environment = if let Some(base_rpc) = args.base_rpc {
-                    let er = args
-                        .er_rpc
-                        .map(|rpc| -> Result<ErEndpoints> {
-                            Ok(ErEndpoints {
-                                rpc: rpc.parse()?,
-                                ws: args.er_ws.context("missing --er-ws")?.parse()?,
-                                metrics: args.metrics.context("missing --metrics")?.parse()?,
-                            })
-                        })
-                        .transpose()?;
-                    Some(Rc::new(Environment {
-                        base_rpc: base_rpc.parse()?,
-                        base_ws: args.base_ws.context("missing --base-ws")?.parse()?,
-                        er,
-                        payer: args.payer.context("missing --payer")?,
-                    }))
-                } else {
-                    None
-                };
-                return interruptible(async move |stop, stop_requested_at| {
-                    let config = ExecutionConfig {
-                        duration: Some(args.duration),
-                        stop: Some(stop),
-                        stop_requested_at: Some(stop_requested_at),
-                        environment,
-                        profile: args.profile,
-                        loop_mode: args.loop_mode,
-                        ..ExecutionConfig::default()
-                    };
-                    Suite::new(
-                        Family::Redline,
-                        args.run,
-                        config,
-                        true,
-                        NonZeroUsize::MIN,
-                        NonZeroUsize::MIN,
-                    )?
-                    .run()
-                    .await
-                })
-                .await;
-            }
-        },
+        Command::Redline(command) => return interruptible(|stop| command.run(stop)).await,
         Command::Continuous(args) => {
             let seed = args.seed.unwrap_or_else(rand::random);
-            return interruptible(async move |stop, stop_requested_at| {
-                let config = ExecutionConfig {
-                    seed,
-                    duration: Some(args.duration),
-                    stop: Some(stop),
-                    stop_requested_at: Some(stop_requested_at),
-                    profile: args.profile,
-                    continuous: true,
-                    ..ExecutionConfig::default()
-                };
-                suite::continuous::run(config, args.shared_concurrency.get()).await
+            return interruptible(async move |stop| {
+                let config = ExecutionConfig { seed, stop: Some(stop) };
+                suite::continuous::run(config, args.shared_concurrency.get()).await?;
+                Ok(ExitCode::SUCCESS)
             })
             .await;
         }

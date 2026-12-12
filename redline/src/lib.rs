@@ -1,83 +1,321 @@
-use anyhow::{anyhow, ensure, Context};
-use redsuite_core::api::{transaction_logs, transaction_meta};
-use redsuite_core::config::ExecutionConfig;
-use redsuite_core::{check, wait, ChainCtx, ErCtx, Result};
-use signature::Signature;
-use std::time::{Duration, Instant};
+mod load;
+mod pool;
+mod report;
+mod smoke;
+mod target;
+
+use std::{
+    future::Future,
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    path::PathBuf,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+
+use anyhow::Context;
+use clap::{Args, Command, Subcommand, ValueEnum};
+use json::json;
+use serde::Serialize;
 use tokio::sync::watch;
 
-pub mod scenarios;
-pub use redline_interface as program;
+use pool::{Access, Pool, Role, MAX_ACCOUNTS};
+use redsuite_core::Result;
+use report::{Code, Report};
+use target::{Session, Target};
 
-pub const ACCOUNT_SPACE: u32 = 256;
+#[derive(Subcommand)]
+pub enum Cli {
+    /// List commands, workloads and probes without connecting to a target.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect fixture readiness without sending transactions.
+    Status(Selection),
+    /// Create missing fixtures or reuse compatible ones.
+    Prepare {
+        #[command(flatten)]
+        selection: Selection,
+        /// Number of write cells for a new pool (default 8).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=MAX_ACCOUNTS))]
+        accounts: Option<u32>,
+    },
+    /// Generate bounded traffic.
+    Load {
+        #[arg(value_enum)]
+        workload: Workload,
+        #[command(flatten)]
+        selection: Selection,
+        #[command(flatten)]
+        options: LoadOptions,
+    },
+    /// Check a public state transition.
+    Smoke {
+        #[arg(value_enum)]
+        probe: Probe,
+        #[command(flatten)]
+        selection: Selection,
+    },
+}
 
-pub fn consumed_cus(logs: &[String]) -> Option<f64> {
-    logs.iter().find_map(|line| {
-        let (_, rest) = line.split_once(" consumed ")?;
-        let (cus, tail) = rest.split_once(" of ")?;
-        if !tail.contains("compute units") {
-            return None;
+#[derive(Args)]
+pub struct Selection {
+    /// Profile name in the configuration file.
+    #[arg(long, value_parser = name)]
+    target: String,
+    /// Named fixture pool.
+    #[arg(long, default_value = "default", value_parser = name)]
+    pool: String,
+    #[arg(long, default_value = "redsuite.toml")]
+    config: PathBuf,
+    /// Pool state directory (default: target/redsuite-redline beside the config).
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    /// Write one versioned JSON result to stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+impl Selection {
+    fn prepare_command(&self) -> Vec<String> {
+        let mut args = vec![
+            "redsuite".into(),
+            "redline".into(),
+            "prepare".into(),
+            "--target".into(),
+            self.target.clone(),
+            "--pool".into(),
+            self.pool.clone(),
+            "--config".into(),
+            self.config.display().to_string(),
+        ];
+        if let Some(dir) = &self.state_dir {
+            args.extend(["--state-dir".into(), dir.display().to_string()]);
         }
-        cus.parse().ok()
-    })
-}
-
-pub async fn probe_cus(er: &ErCtx, signature: &Signature, label: &str, _iters: u32) -> Result<f64> {
-    let probe = er.api().await_transaction(signature).await?;
-    let meta = transaction_meta(&probe)?;
-    let logs = transaction_logs(meta);
-    check!(meta.err == None);
-    consumed_cus(logs).ok_or_else(|| anyhow!("{label}: missing compute-unit consumption: {logs:?}"))
-}
-
-pub mod metrics {
-    pub const ENGINE_TRANSACTIONS: &str = "engine_ledger_transactions";
-    pub const RPC_HANDLED_TRANSACTIONS: &str = "mbv_transaction_processing_time_count";
-    pub const RPC_ACCEPTED_TRANSACTIONS: &str = "mbv_transaction_skip_preflight_count";
-    pub const FAILED_TRANSACTIONS: &str = "engine_processor_failed_transactions_total";
-}
-
-pub async fn await_executed(er: &ErCtx, target: f64, timeout: Duration) -> Result<Duration> {
-    let started = Instant::now();
-    wait::retry("validator transaction count", timeout, async || {
-        let metrics = er.scrape_metrics().await?;
-        let count = metrics
-            .get(metrics::ENGINE_TRANSACTIONS)
-            .context("transaction count metric missing")?;
-        ensure!(count >= target);
-        Ok(())
-    })
-    .await?;
-    Ok(started.elapsed())
-}
-
-pub(crate) struct RunControl {
-    pub duration: Duration,
-    pub stop: watch::Receiver<bool>,
-}
-impl RunControl {
-    pub(crate) fn from_config(config: &ExecutionConfig) -> Result<Self> {
-        Ok(Self {
-            duration: config.duration.context("Redline requires --duration")?,
-            stop: config.stop.clone().context("missing benchmark stop signal")?,
-        })
+        args
     }
-    pub(crate) fn deadline(&self) -> Result<Instant> {
-        Instant::now()
-            .checked_add(self.duration)
-            .context("duration exceeds monotonic clock range")
-    }
-    pub(crate) fn stopped(&self, deadline: Instant) -> bool {
-        Instant::now() >= deadline || *self.stop.borrow()
-    }
+}
 
-    pub(crate) fn completion(&self, result: &Result<()>) -> &'static str {
-        if *self.stop.borrow() {
-            "interrupted"
-        } else if result.is_ok() {
-            "completed"
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Workload {
+    /// Submit writes to the pool's delegated cells on ER.
+    ErWrite,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Probe {
+    /// Check first-read parity, watched base-to-ER propagation and write refusal.
+    Mirror,
+    /// Check delegation, commit, undelegation and post-settlement propagation.
+    Roundtrip,
+}
+
+#[derive(Args)]
+pub struct LoadOptions {
+    /// Logical operations to admit.
+    #[arg(long, conflicts_with = "duration", required_unless_present = "duration")]
+    count: Option<NonZeroU64>,
+    /// Time to admit operations, excluding setup and drain.
+    #[arg(long, value_parser = duration)]
+    duration: Option<Duration>,
+    /// Target logical operations per second.
+    #[arg(long, default_value = "10")]
+    rate: NonZeroU32,
+    /// Maximum concurrent logical operations.
+    #[arg(long, default_value = "4")]
+    concurrency: NonZeroUsize,
+    /// Require confirmed execution in addition to RPC acceptance.
+    #[arg(long)]
+    confirm: bool,
+}
+
+impl LoadOptions {
+    fn limit(&self) -> Result<redsuite_core::runner::Limit> {
+        use redsuite_core::runner::Limit;
+
+        match (self.count, self.duration) {
+            (Some(count), None) => Ok(Limit::Count(count)),
+            (None, Some(duration)) => Ok(Limit::Duration(duration)),
+            _ => Err(
+                anyhow::anyhow!("choose exactly one of --count and --duration")
+                    .context(Code::InvalidInput),
+            ),
+        }
+    }
+}
+
+fn name(value: &str) -> std::result::Result<String, String> {
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
+        return Ok(value.to_owned());
+    }
+    Err("use letters, digits, underscores or hyphens".into())
+}
+
+fn duration(value: &str) -> std::result::Result<Duration, String> {
+    let duration = humantime::parse_duration(value).map_err(|error| error.to_string())?;
+    if duration.is_zero() || Instant::now().checked_add(duration).is_none() {
+        return Err("duration must be positive and fit a monotonic deadline".into());
+    }
+    Ok(duration)
+}
+
+fn print_json(value: &impl Serialize) -> Result<()> {
+    println!("{}", json::to_string(value)?);
+    Ok(())
+}
+
+fn list(as_json: bool) -> Result<ExitCode> {
+    let mut command =
+        Cli::augment_subcommands(Command::new("redline")).disable_help_subcommand(true);
+    command.build();
+    if as_json {
+        let commands: Vec<_> = command.get_subcommands().map(|entry| {
+            let args: Vec<_> = entry.get_arguments().filter(|arg| arg.get_id() != "help").map(|arg| {
+                let values: Vec<_> = arg.get_possible_values().iter().map(|value| json!({
+                    "name": value.get_name(),
+                    "description": value.get_help().map(ToString::to_string),
+                })).collect();
+                json!({
+                    "name": arg.get_id().as_str(),
+                    "flag": arg.get_long(),
+                    "description": arg.get_help().map(ToString::to_string),
+                    "required": arg.is_required_set(),
+                    "defaults": arg.get_default_values().iter().map(|v| v.to_string_lossy()).collect::<Vec<_>>(),
+                    "values": values,
+                })
+            }).collect();
+            json!({
+                "name": entry.get_name(),
+                "description": entry.get_about().map(ToString::to_string),
+                "arguments": args,
+            })
+        }).collect();
+        print_json(&json!({"schema_version": 1, "commands": commands}))?;
+    } else {
+        for entry in command.get_subcommands() {
+            println!(
+                "{}  {}",
+                entry.get_name(),
+                entry.get_about().context("missing command description")?
+            );
+            for argument in entry.get_arguments().filter(|arg| arg.get_long().is_none()) {
+                for value in argument.get_possible_values() {
+                    println!(
+                        "  {}  {}",
+                        value.get_name(),
+                        value.get_help().context("missing name description")?
+                    );
+                }
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+impl Cli {
+    pub async fn run(self, stop: watch::Receiver<bool>) -> Result<ExitCode> {
+        let (selection, command, subject) = match &self {
+            Self::List { json } => return list(*json),
+            Self::Status(selection) => (selection, "status", None),
+            Self::Prepare { selection, .. } => (selection, "prepare", None),
+            Self::Load { selection, workload, .. } => {
+                (selection, "load", workload.to_possible_value())
+            }
+            Self::Smoke { selection, probe } => (selection, "smoke", probe.to_possible_value()),
+        };
+        let started = Instant::now();
+        let mut report = Report::new(
+            command,
+            subject.as_ref().map(|value| value.get_name()),
+            selection,
+        );
+        if !selection.json {
+            eprintln!(
+                "redline {command}: target={}, pool={}",
+                selection.target, selection.pool
+            );
+        }
+        report.stage("config", None, None);
+        let target = Target::read(selection).context(Code::InvalidInput);
+        match &target {
+            Ok(target) => {
+                if let Err(error) = self.run_on_target(target, selection, &stop, &mut report).await
+                {
+                    report.fail(&error);
+                }
+            }
+            Err(error) => report.fail(error),
+        }
+        let exit = report.finish(
+            selection,
+            target.as_ref().ok(),
+            *stop.borrow(),
+            started.elapsed(),
+        );
+        if selection.json {
+            print_json(&report)?;
         } else {
-            "failed"
+            report.print();
         }
+        Ok(exit)
+    }
+
+    async fn run_on_target(
+        &self,
+        target: &Target,
+        selection: &Selection,
+        stop: &watch::Receiver<bool>,
+        report: &mut Report,
+    ) -> Result<()> {
+        let setup = async {
+            let session = Session::connect(target, report).await?;
+            report.stage("pool", None, None);
+            let access = match self {
+                Self::Prepare { accounts, .. } => Access::Prepare(*accounts),
+                _ => Access::Existing,
+            };
+            let pool = Pool::open(selection, &session, access)?;
+            report.manifest = Some(pool.path().to_owned());
+            Ok((session, pool))
+        };
+        let Some((session, mut pool)) = cancellable(stop, setup).await? else {
+            return Ok(());
+        };
+
+        // Traffic owns its stop-and-drain path; all other sends are journaled.
+        if let Self::Load {
+            workload: Workload::ErWrite,
+            options,
+            ..
+        } = self
+        {
+            let setup = pool.require(&session, Role::Load, report);
+            if let Some(cells) = cancellable(stop, setup).await? {
+                load::run(&session, cells, options, stop.clone(), report).await?;
+            }
+            return Ok(());
+        }
+        cancellable(stop, async {
+            match self {
+                Self::Status(_) => pool.status(&session, report).await,
+                Self::Prepare { .. } => pool.prepare(&session, report).await,
+                Self::Smoke { probe, .. } => smoke::run(*probe, &session, &mut pool, report).await,
+                Self::Load { .. } | Self::List { .. } => unreachable!(),
+            }
+        })
+        .await?;
+        Ok(())
+    }
+}
+
+async fn cancellable<T>(
+    stop: &watch::Receiver<bool>,
+    operation: impl Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    let mut stop = stop.clone();
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|stop| *stop) => Ok(None),
+        result = operation => result.map(Some),
     }
 }

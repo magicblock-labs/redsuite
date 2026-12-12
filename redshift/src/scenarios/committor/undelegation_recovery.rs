@@ -12,8 +12,9 @@ use redsuite_core::{
 use signer::Signer;
 use tokio::time;
 
-use super::{check_lockout, write_snapshot};
+use super::write_snapshot;
 use crate::{program::DELEGATION_PROGRAM_ID, ACCOUNT_SPACE, PAYER_LAMPORTS};
+use redsuite_core::api::check_write_lockout;
 
 const INTERCEPT_TIMEOUT: Duration = Duration::from_secs(60);
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(90);
@@ -82,7 +83,7 @@ impl UndelegationRecovery {
             .await?
             .err()
             .with_context(|| format!("ER write accepted {when}"))?;
-        check_lockout(&error)?;
+        check_write_lockout(&error)?;
         let on_er =
             self.er.account(account).await?.context("er copy vanished during the lockout")?;
         ensure!(on_er.data == snapshot);

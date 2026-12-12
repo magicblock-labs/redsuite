@@ -14,43 +14,12 @@ pub mod undelegation_recovery;
 use keypair::Keypair;
 use pubkey::Pubkey;
 use redsuite_core::{
-    api::{transaction_meta, SendError},
+    api::transaction_meta,
     programs::{CellHeader, SettlementMode, REDLINE},
-    rpc_types::response::TransactionError,
     BaseCtx, ChainCtx, ErCtx, Result,
 };
 use signature::Signature;
-use solana_instruction_error::InstructionError;
 use tokio::time;
-
-/// Accepts write-lockout enforcement at admission or execution, not an infrastructure failure.
-fn check_lockout(error: &SendError) -> Result<()> {
-    let locked = match error {
-        SendError::Rejected(error) => {
-            error.error.code.code() == -32003
-                && [
-                    "InvalidWritableAccount",
-                    "ExternalAccountDataModified",
-                    "ProgramFailedToComplete",
-                    "Immutable",
-                ]
-                .iter()
-                .any(|code| error.error.message.contains(code))
-        }
-        SendError::Execution(error) => matches!(
-            error.err,
-            TransactionError::InvalidWritableAccount
-                | TransactionError::InstructionError(
-                    _,
-                    InstructionError::ExternalAccountDataModified
-                        | InstructionError::ProgramFailedToComplete
-                        | InstructionError::Immutable
-                )
-        ),
-    };
-    ensure!(locked, "expected write lockout, got {error}");
-    Ok(())
-}
 
 /// Captures the exact ER image before scheduling its commit, keeping later writes
 /// out of the oracle.

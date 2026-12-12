@@ -7,7 +7,7 @@ pub mod clock;
 pub mod events;
 pub mod http;
 pub mod observations;
-pub mod rate;
+pub(crate) mod rate;
 pub(crate) mod rpc;
 mod socket;
 mod subscription;

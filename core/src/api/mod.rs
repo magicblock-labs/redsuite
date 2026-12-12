@@ -72,6 +72,35 @@ pub enum SendError {
     Execution(#[from] TxError),
 }
 
+/// Accepts write-lockout enforcement at admission or execution, not an infrastructure failure.
+pub fn check_write_lockout(error: &SendError) -> Result<()> {
+    let locked = match error {
+        SendError::Rejected(error) => {
+            error.error.code.code() == -32003
+                && [
+                    "InvalidWritableAccount",
+                    "ExternalAccountDataModified",
+                    "ProgramFailedToComplete",
+                    "Immutable",
+                ]
+                .iter()
+                .any(|code| error.error.message.contains(code))
+        }
+        SendError::Execution(error) => matches!(
+            error.err,
+            TransactionError::InvalidWritableAccount
+                | TransactionError::InstructionError(
+                    _,
+                    InstructionError::ExternalAccountDataModified
+                        | InstructionError::ProgramFailedToComplete
+                        | InstructionError::Immutable
+                )
+        ),
+    };
+    anyhow::ensure!(locked, "expected write lockout, got {error}");
+    Ok(())
+}
+
 /// Confirmation expired without establishing an outcome; it does not imply execution was rejected.
 #[derive(Debug, Error)]
 #[error("transaction unconfirmed after {NETWORK_TIMEOUT:?} (outcome unknown)")]

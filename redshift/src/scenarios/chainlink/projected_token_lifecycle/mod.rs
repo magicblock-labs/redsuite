@@ -176,7 +176,7 @@ pub struct ProjectedTokenLifecycle {
     vault: [Pubkey; 2],
 }
 
-impl Scenario<(), Mode> for ProjectedTokenLifecycle {
+impl Scenario<Mode> for ProjectedTokenLifecycle {
     async fn setup(base: Rc<BaseCtx>, er: ErCtx, mode: Mode) -> Result<Self> {
         let faults = er.faults()?;
         let validator = topology::identity_keypair(&er.identity())?;

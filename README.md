@@ -19,20 +19,19 @@
 ---
 
 RedSuite tests [MagicBlock Validator](https://github.com/magicblock-labs/magicblock-validator)
-against a live local Solana base chain and Ephemeral Rollups (ERs). It submits
+against a live Solana base chain and Ephemeral Rollups (ERs). It submits
 transactions, queries JSON-RPC, follows WebSocket updates, and reads Prometheus
 metrics to check externally observable behavior.
 
 Use it to validate validator changes, reproduce failures across the base-chain
-and rollup boundary, or measure performance under controlled workloads. One
-runner manages the local processes, fixtures, funding, and cleanup for all three
-test families.
+and rollup boundary, or generate bounded traffic. Redshift and Redhat manage a local stack;
+Redline attaches to services you already run.
 
 ## ✨ What you can validate
 
 | Family | Purpose | Result |
 | :-- | :-- | :-- |
-| **Redline** | Measure latency, throughput, and resource use under sustained load. | Benchmark reports with workload settings and measurements. |
+| **Redline** | Generate bounded traffic and smoke-test an existing ER. | Request counts and public state-transition verdicts. |
 | **Redshift** | Check observed state and behavior against expected outcomes. | Pass/fail verdicts with diagnostics. |
 | **Redhat** | Exercise ownership, authorization, and fee rules with adversarial transactions. | Required rejections and state-integrity checks. |
 
@@ -45,8 +44,6 @@ The families cover complementary parts of the validator's behavior:
 - **Recovery and replication:** restarts, interrupted settlement, checkpoint
   recovery, retained history, and leader/verifier recovery.
 - **Application services:** recurring tasks and base-chain actions with callbacks.
-- **Performance under pressure:** compute-heavy traffic, conflicting workloads,
-  subscription fanout, connection churn, and sustained execution with storage observations.
 
 Redhat checks specific adversarial behaviors; it is not a comprehensive security
 assessment of the validator.
@@ -55,7 +52,7 @@ assessment of the validator.
 
 **Scenario → public APIs → base chain and ER → observations and checks**
 
-The harness boots the base chain on demand, loads the required programs, and
+The managed harness boots the base chain on demand, loads the required programs, and
 allocates ports and funded identities. Scenarios use real transactions and
 client-facing interfaces rather than calling validator internals. Client-side
 observations establish behavior; validator metrics provide additional context.
@@ -209,10 +206,8 @@ when finished with `redsuite stack down`.
 | Preview a selection | `redsuite redshift list rpc_` |
 | Run correctness checks (Redshift) | `redsuite redshift run` |
 | Run security checks (Redhat) | `redsuite redhat run` |
-| Measure performance (Redline) | `redsuite redline run --duration 1m` |
-| Use the larger benchmark workloads | `redsuite redline run --profile full --duration 5m` |
-| Generate an hour of mixed load | `redsuite redline run mixed_sustained_load --profile full --duration 1h` |
-| Soak mixed scenarios on one ER | `redsuite continuous --duration 1m` |
+| Soak managed checks on one ER | `redsuite continuous` |
+| Generate traffic or smoke-test an existing ER | [Redline](#redline-on-an-existing-er) |
 | Reduce concurrent storage use | `redsuite redshift run --serial` |
 | Stop the stack after a run | `redsuite redshift run --cleanup` |
 | Inspect processes, endpoints, and logs | `redsuite stack status` |
@@ -222,78 +217,72 @@ chosen family. Multiple selections run together without repeating scenarios;
 an exact name takes precedence over prefix matches. Omit selections to run the
 whole family. Use the family's `list` command to preview selections.
 
-Redline defaults to the shorter `lite` workloads. Only `redline run` and
-`continuous` accept `--profile` or read `REDSUITE_PROFILE`. Correctness and
-adversarial checks use fixed workloads. Redline benchmarks run sequentially;
-checks can use `--fresh-concurrency` to bound concurrent fresh scenarios.
-
 `redshift run` and `redhat run` accept `--seed <U64>` to set the run seed,
 for example `redsuite redhat run --seed 12345`. When omitted, a random seed
 is generated. The chosen seed is logged at `debug` before stack startup and
 included in scenario failure logs.
 
-Redline requires `--duration` for each selected workload; there is no iteration
-limit. Setup and warmup are outside measurement. At expiry or Ctrl+C, admission
-stops, admitted work drains, and workload-specific state checks run. Ctrl+C
-returns 130 and marks reports interrupted. Performance is reported, not judged
-against machine-wide thresholds or saved baselines. Redline assertions, including
-state checks, only log warnings; use Bencher metrics to catch regressions.
-Operational errors, such as failed RPC calls and confirmation or execution-drain
-timeouts, still fail the workload.
-
-`redsuite continuous` repeatedly runs the Redshift, Redhat, and Redline scenarios
-that use the default ER, all on one ER, until a scenario fails or Ctrl+C. Each
-round shuffles the scenarios. Redline workloads and checks marked exclusive wait
-for running scenarios to finish, then run alone. Shared checks can run
-concurrently, bounded by `--shared-concurrency`. Scenarios that need another ER
-configuration or a fresh ER are skipped. The first failure stops admission and
-returns a nonzero status after running scenarios finish. Continuous runs do not
-write Redline reports.
+`redsuite continuous` repeats Redshift and Redhat checks that use the default
+ER until a check fails or you press Ctrl+C. Each round shuffles the scenarios.
+Exclusive checks wait for other work to finish. Shared checks can run
+concurrently, bounded by `--shared-concurrency`.
 
 At `debug`, each round logs its derived seed and the scenarios log as they
 start. Pass the suite's run seed to `--seed` on a fresh stack
 (`redsuite stack down`) to replay the same orders; a stack rejects seeded
 fixtures it has already created. Scenario timing and interleaving are not reproduced.
 
-At `debug`, periodic logs retain interval observations without keeping every
-request in memory.
 The [coverage limits](docs/scenario-gaps.md) distinguish existing proofs from
 deferred scenarios and oracle improvements.
 
-For a live devnet-backed ER, supply the matching base/ER HTTP and WebSocket
-endpoints, the ER metrics endpoint, and a funded setup keypair:
+### Redline on an existing ER
 
-```sh
-redsuite redline run transaction_load_copy --duration 5m \
-  --base-rpc https://api.devnet.solana.com --base-ws wss://api.devnet.solana.com \
-  --er-rpc http://localhost:8899 --er-ws ws://localhost:8900 \
-  --metrics http://localhost:9000 --payer /path/to/setup-keypair.json
+Use the standalone runner binary. Redline doesn't need local validator binaries,
+fixture ELF files, or private metrics. The Redline fixture and delegation
+program must already be deployed on the target base chain, and the payer must
+already be funded.
+
+Save the matching HTTP and WebSocket endpoints in `redsuite.toml`:
+
+```toml
+[targets.dev]
+base_rpc = "http://127.0.0.1:8899"
+base_ws = "ws://127.0.0.1:8900"
+er_rpc = "http://127.0.0.1:7799"
+er_ws = "ws://127.0.0.1:7800"
+payer = "keys/payer.json"
+# er_payer = "keys/er-fee-payer.json"  # if different
 ```
 
-Required programs must already be deployed. RedSuite creates fresh run accounts
-before timing; it does not provision, reconfigure, restart, or stop supplied
-services. Omit ER endpoints to launch a managed ER; omit all environment options
-to use a managed local stack. Host FD/RSS observations are available only for
-locally owned processes.
+```sh
+redsuite redline list --json
+redsuite redline prepare --target dev
+redsuite redline status --target dev
+redsuite redline load er-write --target dev --count 500 --json
+redsuite redline load er-write --target dev --duration 1m --rate 100 --confirm
+redsuite redline smoke mirror --target dev
+redsuite redline smoke roundtrip --target dev --json
+```
 
-### Host and storage considerations
+`prepare` pays for missing fixture accounts and reuses compatible ones. Reruns
+do not recreate or fund compatible fixtures. `--accounts` sets the number of
+write cells on pool creation (default 8). Use a different `--pool` to resize a
+pool, get a new first-read mirror fixture, or run smoke and traffic concurrently.
+The manifest lives under `target/redsuite-redline` beside the config by default;
+use `--config` and `--state-dir` to choose other paths. Do not share a pool
+between machines without sharing its lock. An interrupted roundtrip that leaves
+its cell delegated must be inspected or run with a different pool; it is not reset.
 
-Run **one suite invocation at a time**. Keep the benchmark host free of other
-workloads; the runner isolates its own benchmarks, not unrelated host activity.
-For comparisons, keep the hardware, validator build settings, and workload
-profile consistent.
+A load count is the number of admitted operations, not successful executions.
+Duration excludes setup and drain. The default verdict is RPC acceptance;
+`--confirm` also requires confirmed execution. A smoke checks public behavior
+at confirmed commitment; `mirror` requires a watched update, while `roundtrip`
+requires base settlement and a subsequent base-to-ER update.
 
-Validators preallocate storage in multi-gigabyte steps, so parallel runs need
-space for several rollups. `--serial` runs scenarios one at a time, releasing a
-group's storage when the next scenario cannot reuse it. Scenarios with multiple
-validators still need space for their topology.
-
-Scheduling and cleanup are independent: `--serial` does not stop the shared
-base. Add `--cleanup` to a managed run to finish with `stack down`;
-this does not preserve rollups already cleaned up during the run.
-**`stack down` stops the base and leftover rollups and deletes their
-storage, including separately located accounts databases; logs remain.** The
-harness also reclaims private rollups left behind by failed scenarios.
+For automation, `--json` emits one versioned result on stdout after a valid
+invocation, including failures. Exit codes are 0 (success), 1 (setup, check, or
+operation failure), 2 (invalid input), and 130 (interrupted). Retain the result
+to correlate accounts and signatures if a run fails.
 
 ## 📊 Results and diagnostics
 
@@ -307,55 +296,6 @@ include up to eight recent WARN/ERROR lines per validator from current or
 previous-boot logs. These excerpts can include earlier scenarios.
 `RUST_LOG` also applies to launched validators. A failed run returns a nonzero
 exit status.
-
-Redline writes reports under `target/redsuite-reports/`. Reports include workload
-settings, measurements, and process-launch details. Benchmark runs also record
-suite wall time and execution-lane durations. Continuous-load reports separate
-setup, generation, request drain, and validator drain time.
-
-Read the measurements together:
-
-- **Latency and delivery:** transaction latency is client-observed from one
-  timestamp taken immediately before the `sendTransaction` HTTP request, after
-  signing, blockhash refresh and subscription setup. Delivery is that request's
-  round trip, including Reqwest connection pooling, transport and response
-  processing; signature confirmation and account-update arrival start from the
-  same instant. Account reads and WebSocket churn start immediately before
-  their respective requests. None of these is validator-only processing time,
-  so read them next to the validator's own processing metrics in the same report.
-- **Client scheduling:** `scheduling delay us` is the gap between the pacer
-  admitting a transaction and its task starting, reported apart from request
-  latency. A scheduling delay p95 above the pacing interval, or above the
-  achieved inter-arrival interval for unlimited loads, marks the run
-  `client saturated`: its latency is a client limit. A run that delivered
-  under 90 % of its offered rate is marked `offered rate not sustained`,
-  which validator backpressure can also cause, so read it next to the
-  validator processing metrics in the same report. The BMF export withholds
-  client latency for both. Reports using these boundaries carry a
-  `latency origin` setting: `client, immediately before sendTransaction` for
-  transaction loads and `client, immediately before the request` for account
-  reads and WebSocket churn, listing both when one report mixes them. Older
-  reports without this setting keep their legacy series and should be compared
-  separately.
-- **Load and capacity:** compare offered and achieved traffic before interpreting
-  latency at a claimed load; use fanout and contention workloads to explore limits.
-- **Resources and validator metrics:** CPU, memory, file descriptors, and
-  Prometheus observations help explain changes alongside client-side results.
-
-Export the latest report campaign's supported latency and throughput measurements
-in Bencher Metric Format:
-
-```bash
-redsuite report bmf --out redsuite-bmf.json
-```
-
-The exporter excludes failed and incomplete runs. It withholds client latency
-for `client saturated` or `offered rate not sustained` runs while retaining
-diagnostic measurements. Client latency series have timing-origin suffixes
-(`@send`, `@request`) to keep them separate from legacy series.
-Each invocation writes one `campaign.json` under `target/redsuite-reports`,
-including cells recorded before a scenario finishes. The `latest` file selects
-the campaign to export; older report layouts are not read.
 
 ### Troubleshooting a managed run
 
@@ -384,7 +324,6 @@ progress details without changing the run's checks.
 | `REDSUITE_STACK_DIR` | Place ledgers, stack state, and logs on another disk; defaults to `target/redsuite-stack` under the resource root. |
 | `REDSUITE_ACCOUNTSDB_DIR` | Place rollup and verifier accounts databases separately from their ledgers. |
 | `REDSUITE_CLONE_URL` | Choose the RPC endpoint used to acquire base-chain programs on a cold boot. |
-| `REDSUITE_PROFILE` | Set the `redline run` and `continuous` preset to `lite` or `full`; `--profile` overrides it. Other commands do not read it. |
 | `RUST_LOG` | Log filter for RedSuite and launched validators; defaults to `info`. Use `debug` for passing-run details. |
 
 ### gRPC setup
@@ -403,8 +342,7 @@ only when their scenario explicitly requests it.
 
 Add a scenario to the family that owns its outcome. The harness provides process
 management, clients, funding, and fixtures; the scenario defines its workload
-and checks. Correctness and adversarial scenarios return `Result<()>`;
-benchmarks return a `ScenarioReport`.
+and checks. Correctness and adversarial scenarios return `Result<()>`.
 
 Start with the [example scenario](redshift/src/scenarios/harness/example.rs),
 then register the scenario in its family's catalog with its

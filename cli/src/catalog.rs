@@ -6,7 +6,6 @@ use redsuite_core::{
 
 pub fn entries(family: Family) -> Vec<ScenarioEntry> {
     match family {
-        Family::Redline => redline::scenarios::catalog(),
         Family::Redshift => redshift::scenarios::catalog(),
         Family::Redhat => redhat::scenarios::catalog(),
     }

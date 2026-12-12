@@ -17,7 +17,6 @@ use crate::{
     catalog::{Er, ErGroup, Fixture, ScenarioEntry},
     config::ExecutionConfig,
     context::{BaseCtx, ErCtx},
-    report::{ScenarioReport, Unit},
     resources::LaunchRecord,
     runner::panic_message,
     topology, Result,
@@ -25,43 +24,15 @@ use crate::{
 
 mod diagnostics;
 
-/// A scenario may return measurements even when its validation fails.
-pub trait Verdict {
-    const REPORTS: bool;
-    fn into_result(self) -> (Option<ScenarioReport>, Result<()>);
-}
-
-impl Verdict for () {
-    const REPORTS: bool = false;
-    fn into_result(self) -> (Option<ScenarioReport>, Result<()>) {
-        (None, Ok(()))
-    }
-}
-
-impl Verdict for ScenarioReport {
-    const REPORTS: bool = true;
-    fn into_result(self) -> (Option<ScenarioReport>, Result<()>) {
-        (Some(self), Ok(()))
-    }
-}
-
-impl Verdict for (ScenarioReport, Result<()>) {
-    const REPORTS: bool = true;
-    fn into_result(self) -> (Option<ScenarioReport>, Result<()>) {
-        (Some(self.0), self.1)
-    }
-}
-
 /// Setup produces the state consumed by a scenario on a harness-managed ER.
 /// Options are `()` unless setup needs typed configuration.
-pub trait Scenario<V = (), Options = ()>: Sized + 'static
+pub trait Scenario<Options = ()>: Sized + 'static
 where
-    V: Verdict + 'static,
     Options: 'static,
 {
     fn setup(base: Rc<BaseCtx>, er: ErCtx, options: Options) -> impl Future<Output = Result<Self>>;
 
-    fn run(self) -> impl Future<Output = Result<V>>;
+    fn run(self) -> impl Future<Output = Result<()>>;
 
     fn shared(
         name: &'static str,
@@ -69,7 +40,7 @@ where
         fixtures: &'static [Fixture],
         options: Options,
     ) -> ScenarioEntry {
-        ScenarioEntry::shared::<Self, V, Options>(name, Er::Shared(group), fixtures, options)
+        ScenarioEntry::shared::<Self, Options>(name, Er::Shared(group), fixtures, options)
     }
 
     fn exclusive(
@@ -78,22 +49,21 @@ where
         fixtures: &'static [Fixture],
         options: Options,
     ) -> ScenarioEntry {
-        ScenarioEntry::shared::<Self, V, Options>(name, Er::Exclusive(group), fixtures, options)
+        ScenarioEntry::shared::<Self, Options>(name, Er::Exclusive(group), fixtures, options)
     }
 }
 
 /// A scenario that owns its ER topology.
-pub trait PrivateErScenario<V = (), Options = ()>: Sized + 'static
+pub trait PrivateErScenario<Options = ()>: Sized + 'static
 where
-    V: Verdict + 'static,
     Options: 'static,
 {
     fn setup(base: Rc<BaseCtx>, options: Options) -> impl Future<Output = Result<Self>>;
 
-    fn run(self) -> impl Future<Output = Result<V>>;
+    fn run(self) -> impl Future<Output = Result<()>>;
 
     fn fresh(name: &'static str, fixtures: &'static [Fixture], options: Options) -> ScenarioEntry {
-        ScenarioEntry::private::<Self, V, Options>(name, fixtures, options)
+        ScenarioEntry::private::<Self, Options>(name, fixtures, options)
     }
 }
 
@@ -102,7 +72,6 @@ pub struct RunRecord {
     pub name: String,
     pub outcome: Result<()>,
     pub phase: &'static str,
-    pub report: Option<ScenarioReport>,
     pub wall_seconds: Option<f64>,
     pub launches: Vec<LaunchRecord>,
 }
@@ -121,43 +90,30 @@ impl RunRecord {
             name,
             outcome: Ok(()),
             phase: "preflight",
-            report: None,
             wall_seconds: None,
             launches: Vec::new(),
         }
     }
 
     pub fn passed(&self) -> bool {
-        self.outcome.is_ok() && self.report.as_ref().is_none_or(|r| r.passed)
+        self.outcome.is_ok()
     }
 
-    async fn run<V, State, Body>(
+    async fn run<State, Body>(
         &mut self,
         fixtures: &[Fixture],
-        config: ExecutionConfig,
         base: result::Result<BaseCtx, String>,
         state: result::Result<State, String>,
         body: Body,
     ) -> Result<()>
     where
-        V: Verdict,
-        Body: AsyncFnOnce(Rc<BaseCtx>, State, &mut &'static str) -> Result<V>,
+        Body: AsyncFnOnce(Rc<BaseCtx>, State, &mut &'static str) -> Result<()>,
     {
-        let total = Instant::now();
-        let attached = config.environment.as_ref().is_some_and(|env| env.er.is_some());
-        if V::REPORTS {
-            self.report = Some(
-                ScenarioReport::ok()
-                    .setting("target", if attached { "attached" } else { "managed" }),
-            );
-        }
         self.phase = "topology";
         let base = Rc::new(base.map_err(Error::msg)?);
         let state = state.map_err(Error::msg)?;
         self.phase = "preflight";
-        if config.environment.is_none() {
-            preflight(fixtures)?;
-        }
+        preflight(fixtures)?;
         self.phase = "setup";
         let started = Instant::now();
         // A scenario panic must not skip cleanup or prevent sibling runs.
@@ -167,44 +123,16 @@ impl RunRecord {
         let wall = started.elapsed().as_secs_f64();
         self.launches = base.launches().snapshot();
         self.wall_seconds = Some(wall);
-        let (report, outcome) = match result {
-            Ok(Ok(verdict)) => verdict.into_result(),
-            Ok(Err(error)) => (None, Err(error)),
-            Err(payload) => {
+        match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
                 self.phase = "panic";
-                (None, Err(Error::msg(panic_message(payload))))
-            }
-        };
-        self.report = report.or_else(|| self.report.take()).map(|report| {
-            report
-                .setting("target", if attached { "attached" } else { "managed" })
-                .metric("wall seconds", Unit::Seconds, wall)
-                .metric(
-                    "total seconds",
-                    Unit::Seconds,
-                    total.elapsed().as_secs_f64(),
-                )
-        });
-        outcome
-    }
-
-    fn conclude(
-        &mut self,
-        reports: bool,
-        seed: u64,
-        shared_log: Option<&Path>,
-        shared_setup_failed: bool,
-    ) {
-        if reports {
-            if let Err(error) = crate::report::persist_run(self) {
-                if self.outcome.is_ok() {
-                    self.phase = "persist";
-                    self.outcome = Err(error);
-                } else {
-                    error!(error = %format_args!("{error:#}"), "report not persisted");
-                }
+                Err(Error::msg(panic_message(error)))
             }
         }
+    }
+
+    fn conclude(&mut self, seed: u64, shared_log: Option<&Path>, shared_setup_failed: bool) {
         if self.passed() {
             debug!(seconds = self.wall_seconds, "passed");
             return;
@@ -224,7 +152,7 @@ impl RunRecord {
     }
 }
 
-pub(crate) async fn run_shared_scenario<V, Body>(
+pub(crate) async fn run_shared_scenario<Body>(
     name: String,
     fixtures: &[Fixture],
     config: ExecutionConfig,
@@ -233,8 +161,7 @@ pub(crate) async fn run_shared_scenario<V, Body>(
     body: Body,
 ) -> RunRecord
 where
-    V: Verdict,
-    Body: AsyncFnOnce(Rc<BaseCtx>, ErCtx, &mut &'static str) -> Result<V>,
+    Body: AsyncFnOnce(Rc<BaseCtx>, ErCtx, &mut &'static str) -> Result<()>,
 {
     let log = match &er {
         Ok(er) => er.log_path().await,
@@ -271,7 +198,7 @@ where
     .await
 }
 
-pub(crate) async fn run_private_er_scenario<V, Body>(
+pub(crate) async fn run_private_er_scenario<Body>(
     name: String,
     fixtures: &[Fixture],
     config: ExecutionConfig,
@@ -279,8 +206,7 @@ pub(crate) async fn run_private_er_scenario<V, Body>(
     body: Body,
 ) -> RunRecord
 where
-    V: Verdict,
-    Body: AsyncFnOnce(Rc<BaseCtx>, &mut &'static str) -> Result<V>,
+    Body: AsyncFnOnce(Rc<BaseCtx>, &mut &'static str) -> Result<()>,
 {
     execute(
         name,
@@ -296,7 +222,7 @@ where
 
 // Error-level spans retain context without emitting standalone events.
 #[instrument(name = "run", skip_all, level = "error", fields(scenario = %name, phase))]
-async fn execute<V, State, Body>(
+async fn execute<State, Body>(
     name: String,
     fixtures: &[Fixture],
     config: ExecutionConfig,
@@ -306,17 +232,15 @@ async fn execute<V, State, Body>(
     body: Body,
 ) -> RunRecord
 where
-    V: Verdict,
-    Body: AsyncFnOnce(Rc<BaseCtx>, State, &mut &'static str) -> Result<V>,
+    Body: AsyncFnOnce(Rc<BaseCtx>, State, &mut &'static str) -> Result<()>,
 {
-    let persist = V::REPORTS && !config.continuous;
     let seed = config.seed;
     let shared_setup_failed = base.is_err() || state.is_err();
     let run = async {
         let mut record = RunRecord::new(name);
         debug!("started");
-        record.outcome = record.run(fixtures, config, base, state, body).await;
-        record.conclude(persist, seed, shared_log.as_deref(), shared_setup_failed);
+        record.outcome = record.run(fixtures, base, state, body).await;
+        record.conclude(seed, shared_log.as_deref(), shared_setup_failed);
         record
     };
     // Dropping the LocalSet cancels scenario-owned readers and background tasks.
