@@ -1,7 +1,6 @@
-use super::ER_BLOCKHASH_TTL;
+use super::{BASE_BLOCKHASH_TTL, ER_BLOCKHASH_TTL};
 use crate::{
     api::{Api, SendError},
-    runner::{Delivery, SendTransaction},
     Result,
 };
 use hash::Hash;
@@ -68,6 +67,10 @@ impl TxSender {
         Self { api, blockhash, payer }
     }
 
+    pub fn api(&self) -> &Api {
+        &self.api
+    }
+
     pub fn payer(&self) -> &Keypair {
         &self.payer
     }
@@ -86,17 +89,6 @@ impl TxSender {
 
     pub async fn submit_prepared(&self, tx: &Transaction) -> Result<Signature> {
         self.api.send_transaction(tx).await
-    }
-
-    pub fn deliver(&self, tx: Transaction) -> impl Delivery {
-        let api = self.api.clone();
-        SendTransaction(
-            move |_: Instant| async move { api.send_transaction(&tx).await.map(|_| ()) },
-        )
-    }
-
-    pub async fn staged(self, ixs: impl AsRef<[Instruction]>) -> Result<impl Delivery> {
-        Ok(self.deliver(self.prepare(ixs.as_ref()).await?))
     }
 
     pub async fn submit(&self, ixs: &[Instruction]) -> Result<Signature> {
@@ -127,9 +119,17 @@ pub struct ErClient {
 
 impl ErClient {
     pub fn new(rpc_url: Url, ws_url: Url) -> Self {
+        Self::with_ttl(rpc_url, ws_url, ER_BLOCKHASH_TTL)
+    }
+
+    pub fn base(rpc_url: Url, ws_url: Url) -> Self {
+        Self::with_ttl(rpc_url, ws_url, BASE_BLOCKHASH_TTL)
+    }
+
+    fn with_ttl(rpc_url: Url, ws_url: Url, ttl: Duration) -> Self {
         Self {
             api: Api::new(rpc_url, ws_url),
-            blockhash: Rc::new(BlockhashCache::new(ER_BLOCKHASH_TTL)),
+            blockhash: Rc::new(BlockhashCache::new(ttl)),
         }
     }
 

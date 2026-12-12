@@ -1,6 +1,6 @@
 use clap::Subcommand;
 
-use crate::{report, topology, Result};
+use crate::{topology, Result};
 
 pub const ENV_VARS: &[(&str, &str)] = &[
     (
@@ -68,9 +68,6 @@ pub enum Command {
     /// Inspect the shared stack and leftover rollup processes.
     #[command(subcommand)]
     Stack(Stack),
-    /// Export benchmark reports.
-    #[command(subcommand)]
-    Report(Report),
 }
 
 #[derive(Subcommand)]
@@ -79,16 +76,6 @@ pub enum Stack {
     Status,
     /// Stop the stack and remove its storage, retaining logs.
     Down,
-}
-
-#[derive(Subcommand)]
-pub enum Report {
-    /// Export the latest campaign in Bencher Metric Format.
-    Bmf {
-        /// Write JSON to a file instead of stdout.
-        #[arg(long, value_name = "PATH")]
-        out: Option<String>,
-    },
 }
 
 impl Command {
@@ -100,7 +87,6 @@ impl Command {
                 println!("stack down");
                 Ok(())
             }
-            Command::Report(Report::Bmf { out }) => report::bmf(out.as_deref()),
         }
     }
 }

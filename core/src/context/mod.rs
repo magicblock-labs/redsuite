@@ -13,7 +13,7 @@ use std::{
 };
 
 use account::Account;
-use anyhow::{Context, Error};
+use anyhow::Context;
 use instruction::Instruction;
 use keypair::Keypair;
 use pubkey::Pubkey;
@@ -24,11 +24,9 @@ use url::Url;
 use crate::{
     api::{Api, Metrics, MetricsCollector, SendError},
     cells,
-    config::{ErEndpoints, ExecutionConfig},
+    config::ExecutionConfig,
     netfault::{Faults, Proxy},
-    report::{self, ScenarioReport},
     resources::Launches,
-    rpc_types::{request::RpcRequest, response::RpcIdentity},
     topology::{PrivateEr, RestartConfig, RestartOutcome},
     transport::NETWORK_TIMEOUT,
     wait, Result,
@@ -100,7 +98,6 @@ pub trait ChainCtx: Sized {
 }
 
 pub struct BaseCtx {
-    scenario: Option<String>,
     api: Api,
     grpc: Option<(Url, String)>,
     blockhash: Rc<BlockhashCache>,
@@ -110,20 +107,9 @@ pub struct BaseCtx {
 
 impl BaseCtx {
     pub async fn airdrop(&self, pk: &Pubkey, lamports: u64) -> Result<()> {
-        if let Some(environment) = &self.config.environment {
-            use signer::{EncodableKey, Signer};
-            let payer = Keypair::read_from_file(&environment.payer)
-                .map_err(|error| Error::msg(format!("reading setup payer: {error}")))?;
-            self.submit_and_confirm(
-                &payer,
-                &[crate::system::transfer(&payer.pubkey(), pk, lamports)],
-            )
-            .await
-            .map(|_| ())
-        } else {
-            airdrop_and_confirm(&self.api, pk, lamports).await
-        }
+        airdrop_and_confirm(&self.api, pk, lamports).await
     }
+
     pub(crate) fn new(
         rpc_url: Url,
         ws_url: Url,
@@ -131,7 +117,6 @@ impl BaseCtx {
         config: ExecutionConfig,
     ) -> Self {
         Self {
-            scenario: None,
             api: Api::new(rpc_url, ws_url),
             grpc,
             blockhash: Rc::new(BlockhashCache::new(BASE_BLOCKHASH_TTL)),
@@ -140,9 +125,8 @@ impl BaseCtx {
         }
     }
 
-    pub(crate) fn for_scenario(&self, name: String, config: ExecutionConfig) -> Self {
+    pub(crate) fn for_scenario(&self, config: ExecutionConfig) -> Self {
         Self {
-            scenario: Some(name),
             api: self.api.clone().scoped(),
             grpc: self.grpc.clone(),
             blockhash: Rc::new(BlockhashCache::new(BASE_BLOCKHASH_TTL)),
@@ -153,13 +137,6 @@ impl BaseCtx {
 
     pub(crate) fn launches(&self) -> &Launches {
         &self.launches
-    }
-
-    /// Persists a benchmark cell under this run without making it fatal on I/O failure.
-    pub fn report_cell(&self, label: &str, report: &ScenarioReport) -> Result<()> {
-        let name = self.scenario.as_deref().context("cell report outside a scenario run")?;
-        report::persist_cell(name, label, report);
-        Ok(())
     }
 
     pub fn grpc(&self) -> Option<(&Url, &str)> {
@@ -309,18 +286,6 @@ impl ErCtx {
         let owner = self.owner().context("attached ER storage is not locally owned")?;
         let path = owner.lock().await.storage_dir().to_owned();
         Ok(path)
-    }
-
-    pub async fn attach(endpoints: &ErEndpoints) -> Result<Self> {
-        let api = Api::new(endpoints.rpc.clone(), endpoints.ws.clone());
-        let identity: RpcIdentity = api.call(RpcRequest::GetIdentity, &[0u8; 0]).await?;
-        Ok(Self::new(
-            endpoints.rpc.clone(),
-            endpoints.ws.clone(),
-            endpoints.metrics.clone(),
-            identity.identity.parse()?,
-            0,
-        ))
     }
 
     pub fn ws_url(&self) -> &Url {

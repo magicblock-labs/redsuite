@@ -91,7 +91,7 @@ pub(super) async fn connect(url: &Url) -> Result<Socket> {
     let (socket, _) = time::timeout(NETWORK_TIMEOUT, connect_async(url.as_str()))
         .await
         .context("websocket connect timed out")?
-        .with_context(|| url.to_string())?;
+        .context("websocket handshake failed")?;
     Ok(socket)
 }
 
