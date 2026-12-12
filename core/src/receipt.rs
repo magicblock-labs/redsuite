@@ -76,13 +76,13 @@ pub struct CommitWatch {
 }
 
 impl CommitWatch {
-    pub async fn new(er: &ErCtx, payer: &Pubkey) -> Result<Self> {
+    pub async fn new(api: &Api, identity: &Pubkey, payer: &Pubkey) -> Result<Self> {
         let deadline = time::Instant::now() + NETWORK_TIMEOUT;
-        let events = er.api().events().await?;
+        let events = api.events().await?;
         let scheduling = events.logs(payer).await?;
-        let receipts = events.logs(&er.identity()).await?;
+        let receipts = events.logs(identity).await?;
         Ok(Self {
-            api: er.api().clone(),
+            api: api.clone(),
             scheduling,
             receipts,
             deadline,
@@ -90,12 +90,21 @@ impl CommitWatch {
     }
 
     pub async fn check(
-        mut self,
-        base: &BaseCtx,
+        self,
+        base: &Api,
         signature: &Signature,
         expected: &[Pubkey],
         undelegate: bool,
     ) -> Result<CommitReceipt> {
+        let deadline = self.deadline;
+        let receipt = self.receipt(signature).await?;
+        time::timeout_at(deadline, receipt.verify(base, expected, undelegate))
+            .await
+            .context("settlement did not confirm before deadline")??;
+        Ok(receipt)
+    }
+
+    pub async fn receipt(mut self, signature: &Signature) -> Result<CommitReceipt> {
         time::timeout_at(self.deadline, async {
             let scheduling = self.scheduling.for_signature(signature).await?;
             ensure!(
@@ -123,7 +132,6 @@ impl CommitWatch {
                     fetch_commit_receipt_by_intent(&self.api, &address, intent_id, min_slot).await?
                 }
             };
-            receipt.verify(base, expected, undelegate).await?;
             Ok(receipt)
         })
         .await
@@ -144,13 +152,13 @@ impl ErCtx {
         expect_undelegation: bool,
     ) -> Result<CommitReceipt> {
         let receipt = fetch_commit_receipt(self.api(), signature).await?;
-        receipt.verify(base, expected, expect_undelegation).await?;
+        receipt.verify(base.api(), expected, expect_undelegation).await?;
         Ok(receipt)
     }
 }
 
 impl CommitReceipt {
-    async fn verify(&self, base: &BaseCtx, expected: &[Pubkey], undelegate: bool) -> Result<()> {
+    async fn verify(&self, base: &Api, expected: &[Pubkey], undelegate: bool) -> Result<()> {
         if let Some(message) = &self.error_message {
             if self.failure_is_duplicate_rejection() {
                 log_duplicate_rejection(&self.signature, message);
@@ -162,7 +170,7 @@ impl CommitReceipt {
             ));
         }
         self.check_accounts(expected, undelegate)?;
-        self.confirm(base.api()).await
+        self.confirm(base).await
     }
     pub fn check_included(&self, expected: &[Pubkey]) -> Result<()> {
         let mut included = self.included.clone();

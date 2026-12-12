@@ -22,14 +22,6 @@ pub fn running_base_programs() -> Option<Vec<String>> {
 }
 
 pub async fn base_only(config: ExecutionConfig) -> Result<BaseCtx> {
-    if let Some(environment) = &config.environment {
-        return Ok(BaseCtx::new(
-            environment.base_rpc.clone(),
-            environment.base_ws.clone(),
-            None,
-            config,
-        ));
-    }
     let _lock = state::acquire_lock().await?;
 
     let state = ensure_base(config.clone()).await?;

@@ -1,4 +1,4 @@
-use std::{ops::ControlFlow, rc::Rc, result};
+use std::{future::pending, ops::ControlFlow, rc::Rc, result};
 
 use account::Account;
 use anyhow::{anyhow, ensure, Context, Error};
@@ -27,10 +27,15 @@ pub struct AccountWatch {
     subscriptions: Vec<Subscription<Response<UiAccount>>>,
     accounts: Vec<Option<Account>>,
     seen: Vec<bool>,
+    last_slot: Option<u64>,
     deadline: time::Instant,
 }
 
 impl AccountWatch {
+    pub fn last_slot(&self) -> Option<u64> {
+        self.last_slot
+    }
+
     /// Seed an existing-state observation without refetching on subsequent updates.
     pub fn seed(&mut self, accounts: Vec<Option<Account>>) -> Result<()> {
         ensure!(
@@ -62,6 +67,7 @@ impl AccountWatch {
             )
             .await
             .with_context(|| format!("{what}: {error:#}; accounts={:?}", self.addresses))??;
+            self.last_slot = Some(update.context.slot);
             let account = decode_account(update.value)?;
             // Account subscriptions report closure as the empty system account.
             self.accounts[index] = (account != Account::default()).then_some(account);
@@ -140,6 +146,7 @@ impl Api {
             subscriptions,
             accounts: vec![None; addresses.len()],
             seen: vec![false; addresses.len()],
+            last_slot: None,
             deadline,
         })
     }
@@ -163,6 +170,40 @@ impl Api {
         slots.query_until(deadline, what, observe).await
     }
 
+    /// Wait for the ER's public view to distinguish a delegated account from a mirror.
+    pub async fn await_delegation(
+        &self,
+        account: &Pubkey,
+        delegated: bool,
+        what: &str,
+    ) -> Result<()> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Status {
+            is_delegated: bool,
+        }
+        self.await_query(what, async || {
+            let status: Status = self
+                .call(
+                    solana_rpc_client_types::request::RpcRequest::Custom {
+                        method: "getDelegationStatus",
+                    },
+                    &(account.to_string(),),
+                )
+                .await?;
+            let observation = if status.is_delegated == delegated {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "account {account}: expected delegated={delegated}, observed {}",
+                    status.is_delegated
+                ))
+            };
+            Ok(wait::check(observation))
+        })
+        .await
+    }
+
     pub async fn await_slot(&self, slot: u64) -> Result<u64> {
         // Slot notifications are processed; preserve the confirmed HTTP observation.
         self.await_query(&format!("confirmed slot >= {slot}"), async || {
@@ -180,28 +221,45 @@ impl Api {
     /// Execution failure is an inner error; transport failure or unknown outcome is an outer error.
     pub async fn try_confirm(&self, signature: &Signature) -> Result<result::Result<(), TxError>> {
         time::timeout(NETWORK_TIMEOUT, async {
-            let events = self.events().await?;
-            let mut subscription =
-                events.signature(signature, CommitmentConfig::confirmed()).await?;
-            if let Some(Response {
-                value: RpcSignatureResult::ProcessedSignature(result),
-                ..
-            }) = subscription.try_next()?
-            {
-                return Ok(result.err.map_or(Ok(()), |err| Err(TxError { err: err.into() })));
+            let subscription = async {
+                self.events().await?.signature(signature, CommitmentConfig::confirmed()).await
             }
-            if let Some(status) = self.get_signature_status(signature).await? {
-                if let Some(err) = status.err {
-                    return Ok(Err(TxError { err }));
+            .await;
+            let mut subscription = match subscription {
+                Ok(subscription) => subscription,
+                Err(error) => return self.confirmed_outcome(signature).await?.ok_or(error),
+            };
+            // The RPC lookup covers signatures that landed before the watch was
+            // armed. Neither a slow lookup nor a lost watch should hide a confirmation.
+            let status = async {
+                match self.confirmed_outcome(signature).await {
+                    Ok(Some(outcome)) => outcome,
+                    _ => pending().await,
                 }
-                if status.satisfies_commitment(CommitmentConfig::confirmed()) {
-                    return Ok(Ok(()));
-                }
+            };
+            let outcome = tokio::select! {
+                biased;
+                outcome = Self::signature_outcome(&mut subscription) => outcome,
+                outcome = status => Ok(outcome),
+            };
+            match outcome {
+                Ok(outcome) => Ok(outcome),
+                Err(error) => self.confirmed_outcome(signature).await?.ok_or(error),
             }
-            Self::signature_outcome(&mut subscription).await
         })
         .await
         .map_err(|_| ConfirmTimeout)?
+    }
+
+    async fn confirmed_outcome(
+        &self,
+        signature: &Signature,
+    ) -> Result<Option<result::Result<(), TxError>>> {
+        Ok(self
+            .get_signature_status(signature)
+            .await?
+            .filter(|status| status.satisfies_commitment(CommitmentConfig::confirmed()))
+            .map(|status| status.err.map_or(Ok(()), |err| Err(TxError { err }))))
     }
 
     /// Ignores received-signature notifications; completes only on a processed signature result.

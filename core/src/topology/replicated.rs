@@ -21,7 +21,6 @@ use super::{
 use crate::{
     api::{Metrics, MetricsCollector},
     context::{BaseCtx, ErCtx},
-    report,
     resources::LaunchRecord,
     Result,
 };
@@ -296,7 +295,7 @@ pub async fn replicated(base: &BaseCtx, leader: ErCtx) -> Result<ReplicatedTopol
     let verifier_bin = config::find_verifier_bin()?;
 
     let dir = state::stack_dir();
-    let (bin_version, bin_fingerprint) = report::binary_provenance(&verifier_bin);
+    let (bin_version, bin_fingerprint) = crate::resources::binary_provenance(&verifier_bin);
 
     let mut verifiers = Vec::with_capacity(allowed.len());
     for (index, expected) in allowed.iter().enumerate() {

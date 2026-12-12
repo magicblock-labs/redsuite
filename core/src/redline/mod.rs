@@ -1,78 +1,18 @@
-use std::{fmt::Display, ops::Range, panic::Location, sync::Arc};
+use std::ops::Range;
 
 use anyhow::ensure;
-use instruction::Instruction;
 use keypair::Keypair;
 use pubkey::Pubkey;
 
 use signer::Signer;
-use tracing::warn;
-use url::Url;
 
 use crate::{
     prep,
     programs::{CellId, Redline},
-    runner::{execute_threaded, RunOutcome, ThreadRunConfig},
-    transport::clock::{SendClock, Stamped},
     ChainCtx, Result,
 };
 
 pub mod causal;
-
-#[macro_export]
-macro_rules! check {
-    ($($condition:tt)+) => {
-        $crate::redline::check_that(|| {
-            $crate::__ensure!($($condition)+);
-            Ok(())
-        })
-    };
-}
-
-#[track_caller]
-pub fn check_that(condition: impl FnOnce() -> Result<()>) {
-    check_ok(condition(), "redline check missed");
-}
-
-#[track_caller]
-pub fn check_ok<T>(result: Result<T>, miss: impl Display) -> Option<T> {
-    match result {
-        Ok(value) => Some(value),
-        Err(error) => {
-            warn!(location = %Location::caller(), error = %format_args!("{error:#}"), "{miss}");
-            None
-        }
-    }
-}
-
-pub async fn execute_kernel<K>(
-    config: ThreadRunConfig,
-    rpc_url: Url,
-    ws_url: Url,
-    payers: Arc<Vec<[u8; 64]>>,
-    first_id: u64,
-    kernel: K,
-    clock: Option<Arc<SendClock>>,
-) -> Result<RunOutcome>
-where
-    K: Fn(u64) -> Instruction + Clone + Send + 'static,
-{
-    let threads = config.threads;
-    execute_threaded(config, move |worker| {
-        let senders = prep::worker_senders(&rpc_url, &ws_url, &payers, worker, threads);
-        let kernel = kernel.clone();
-        let clock = clock.clone();
-        move |id: u64| {
-            let id = first_id + id;
-            let ix = kernel(id);
-            let sender = senders[(id as usize) % senders.len()].clone();
-            let clock = clock.clone();
-            let staged = sender.staged([ix]);
-            async move { Ok(Stamped::new(clock, id, staged.await?)) }
-        }
-    })
-    .await
-}
 
 pub struct Accounts {
     pub program_id: Pubkey,

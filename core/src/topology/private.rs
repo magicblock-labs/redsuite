@@ -27,7 +27,6 @@ use crate::{
     catalog::ErGroup,
     context::{BaseCtx, ChainCtx, ErCtx},
     netfault::Proxy,
-    report,
     resources::LaunchRecord,
     Result,
 };
@@ -51,22 +50,14 @@ pub struct PrivateEr {
     ports: PortLease,
 }
 
-/// Owns the local process for an ER group; attached groups only borrow endpoints.
+/// Owns the local process for an ER group.
 pub struct GroupEr {
-    owner: Option<Rc<Mutex<PrivateEr>>>,
+    owner: Rc<Mutex<PrivateEr>>,
     ctx: ErCtx,
 }
 
 impl GroupEr {
     pub async fn boot(group: &ErGroup, base: &BaseCtx) -> Result<Self> {
-        if let Some(endpoints) = base.config().environment.as_ref().and_then(|env| env.er.as_ref())
-        {
-            return Ok(Self {
-                owner: None,
-                ctx: ErCtx::attach(endpoints).await?,
-            });
-        }
-
         let proxy = if group.proxy { Some(Rc::new(Proxy::spawn(base).await?)) } else { None };
         let mut options = group.options();
         options.proxy = proxy.as_deref();
@@ -76,7 +67,7 @@ impl GroupEr {
         let owner = Rc::new(Mutex::new(er));
         ctx.owner = Some(Rc::downgrade(&owner));
         ctx.proxy = proxy;
-        Ok(Self { owner: Some(owner), ctx })
+        Ok(Self { owner, ctx })
     }
 
     pub fn ctx(&self) -> &ErCtx {
@@ -84,14 +75,11 @@ impl GroupEr {
     }
 
     pub async fn finish(self) -> Result<()> {
-        if let Some(owner) = self.owner {
-            Rc::into_inner(owner)
-                .context("ER group still in use during teardown")?
-                .into_inner()
-                .finish()
-                .await?;
-        }
-        Ok(())
+        Rc::into_inner(self.owner)
+            .context("ER group still in use during teardown")?
+            .into_inner()
+            .finish()
+            .await
     }
 }
 
@@ -326,7 +314,7 @@ pub async fn private_er(base: &BaseCtx, options: ErOptions<'_>) -> Result<Privat
         .spawn_initial(base, endpoints, &mut ports, &log)
         .await
         .with_context(|| format!("starting rollup `{}`", options.label))?;
-    let (bin_version, bin_fingerprint) = report::binary_provenance(&plan.bin);
+    let (bin_version, bin_fingerprint) = crate::resources::binary_provenance(&plan.bin);
     let launch = LaunchRecord {
         label: options.label,
         role: role.to_owned(),

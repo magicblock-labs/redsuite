@@ -12,7 +12,6 @@ use crate::{
     context::{BaseCtx, ErCtx},
     scenario::{
         run_private_er_scenario, run_shared_scenario, PrivateErScenario, RunRecord, Scenario,
-        Verdict,
     },
     topology::ErOptions,
     Result,
@@ -20,7 +19,6 @@ use crate::{
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
 pub enum Family {
-    Redline,
     Redshift,
     Redhat,
 }
@@ -28,7 +26,6 @@ pub enum Family {
 impl Family {
     pub const fn prefix(self) -> &'static str {
         match self {
-            Family::Redline => "redline",
             Family::Redshift => "redshift",
             Family::Redhat => "redhat",
         }
@@ -187,21 +184,20 @@ impl ScenarioEntry {
     ) -> ScenarioFuture {
         let name = self.name(family);
         let base = base
-            .map(|base| base.for_scenario(name.clone(), config.clone()))
+            .map(|base| base.for_scenario(config.clone()))
             .map_err(|error| format!("{error:#}"));
         let er = er.map(|er| er.cloned().map_err(|error| format!("{error:#}")));
         (self.run)(name, self.fixtures, config, base, er)
     }
 
-    pub(crate) fn shared<S, V, Options>(
+    pub(crate) fn shared<S, Options>(
         short_name: &'static str,
         er: Er,
         fixtures: &'static [Fixture],
         options: Options,
     ) -> Self
     where
-        S: Scenario<V, Options>,
-        V: Verdict + 'static,
+        S: Scenario<Options>,
         Options: 'static,
     {
         Self {
@@ -229,14 +225,13 @@ impl ScenarioEntry {
         }
     }
 
-    pub(crate) fn private<S, V, Options>(
+    pub(crate) fn private<S, Options>(
         short_name: &'static str,
         fixtures: &'static [Fixture],
         options: Options,
     ) -> Self
     where
-        S: PrivateErScenario<V, Options>,
-        V: Verdict + 'static,
+        S: PrivateErScenario<Options>,
         Options: 'static,
     {
         Self {

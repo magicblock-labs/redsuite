@@ -482,21 +482,16 @@ impl ErPlan {
         ports: &mut PortLease,
         log: &Path,
     ) -> Result<Child> {
-        let managed_base = base.config().environment.is_none();
-        if managed_base {
-            ensure!(
-                self.params.rpc_url() == endpoints.rpc_url.as_str(),
-                "ER settings changed the base RPC selected by the managed topology"
-            );
-        }
+        ensure!(
+            self.params.rpc_url() == endpoints.rpc_url.as_str(),
+            "ER settings changed the base RPC selected by the managed topology"
+        );
         let identity = self.identity();
         identity::ensure_identity_funded(base, &identity).await?;
         self.write_config()?;
-        if managed_base {
-            self.provision()
-                .await
-                .with_context(|| format!("provisioning leader {identity}"))?;
-        }
+        self.provision()
+            .await
+            .with_context(|| format!("provisioning leader {identity}"))?;
         ports.release();
         self.spawn_prepared(log)
     }

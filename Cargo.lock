@@ -3568,18 +3568,23 @@ name = "redline"
 version = "3.9.2"
 dependencies = [
  "anyhow",
- "futures-util",
- "redline-interface",
+ "clap",
+ "humantime",
+ "rand 0.8.6",
  "redsuite-core",
+ "serde",
+ "serde_with",
+ "solana-hash 4.4.0",
  "solana-instruction 3.4.0",
  "solana-keypair",
  "solana-pubkey 4.2.0",
- "solana-sdk-ids 3.1.0",
  "solana-signature",
  "solana-signer",
+ "solana-transaction 4.1.6",
  "sonic-rs",
+ "thiserror 2.0.21",
  "tokio",
- "tracing",
+ "toml 0.8.23",
  "url",
 ]
 
