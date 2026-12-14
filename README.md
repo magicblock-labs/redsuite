@@ -274,10 +274,32 @@ between machines without sharing its lock. An interrupted roundtrip that leaves
 its cell delegated must be inspected or run with a different pool; it is not reset.
 
 A load count is the number of admitted operations, not successful executions.
-Duration excludes setup and drain. The default verdict is RPC acceptance;
-`--confirm` also requires confirmed execution. A smoke checks public behavior
+Duration excludes setup and drain. With `er-write`, the default verdict is RPC
+acceptance; `--confirm` also requires confirmed execution. A smoke checks public behavior
 at confirmed commitment; `mirror` requires a watched update, while `roundtrip`
 requires base settlement and a subsequent base-to-ER update.
+
+For sustained handoffs, prepare a lifecycle pool with the rebuilt Redline
+fixture deployed on base:
+
+```sh
+redsuite redline prepare --target dev --pool lifecycle --lifecycle-cells 4
+redsuite redline load lifecycle --target dev --pool lifecycle --duration 5m --rate 2
+redsuite redline load lifecycle --target dev --pool lifecycle --count 12 --json
+```
+
+Here `--rate` means lifecycle starts per second (default 1), not transactions
+per second. Each cell cycles through watched base writes, delegation with or
+without an activation action, ER writes, optional commits with or without an
+action, and both undelegation routes. A healthy count of 12 covers the full
+rotation. Use a funded ER payer for settlement and action fees.
+
+When a run stops, it drains active cycles for a bounded time. `status` shows any
+unfinished cells. The next `load lifecycle` reconciles them from confirmed
+evidence before starting new cycles; it won't replace an unresolved send.
+It retries a confirmed failure or an expired, absent transaction only after
+checking that the previous state still holds. Recovery isn't counted as load.
+Event rates include the drain interval.
 
 For automation, `--json` emits one versioned result on stdout after a valid
 invocation, including failures. Exit codes are 0 (success), 1 (setup, check, or

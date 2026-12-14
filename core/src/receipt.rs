@@ -221,7 +221,9 @@ impl CommitReceipt {
 
     pub async fn confirm(&self, base: &Api) -> Result<()> {
         for chain_signature in &self.base_signatures {
-            base.confirm(chain_signature).await.context("base settlement confirmation")?;
+            base.confirm(chain_signature)
+                .await
+                .with_context(|| format!("base settlement confirmation for {chain_signature}"))?;
         }
         Ok(())
     }

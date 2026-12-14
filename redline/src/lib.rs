@@ -1,3 +1,4 @@
+mod lifecycle;
 mod load;
 mod pool;
 mod report;
@@ -39,6 +40,9 @@ pub enum Cli {
         /// Number of write cells for a new pool (default 8).
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=MAX_ACCOUNTS))]
         accounts: Option<u32>,
+        /// Add this many reusable lifecycle cells and their action counters.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=MAX_ACCOUNTS))]
+        lifecycle_cells: Option<u32>,
     },
     /// Generate bounded traffic.
     Load {
@@ -77,18 +81,20 @@ pub struct Selection {
 }
 
 impl Selection {
-    fn prepare_command(&self) -> Vec<String> {
-        let mut args = vec![
-            "redsuite".into(),
-            "redline".into(),
-            "prepare".into(),
+    fn command(&self, command: &[&str]) -> Vec<String> {
+        let mut args: Vec<_> = ["redsuite", "redline"]
+            .into_iter()
+            .chain(command.iter().copied())
+            .map(str::to_owned)
+            .collect();
+        args.extend([
             "--target".into(),
             self.target.clone(),
             "--pool".into(),
             self.pool.clone(),
             "--config".into(),
             self.config.display().to_string(),
-        ];
+        ]);
         if let Some(dir) = &self.state_dir {
             args.extend(["--state-dir".into(), dir.display().to_string()]);
         }
@@ -100,6 +106,8 @@ impl Selection {
 pub enum Workload {
     /// Submit writes to the pool's delegated cells on ER.
     ErWrite,
+    /// Verify repeated delegation, settlement, and base-to-ER propagation.
+    Lifecycle,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -118,18 +126,22 @@ pub struct LoadOptions {
     /// Time to admit operations, excluding setup and drain.
     #[arg(long, value_parser = duration)]
     duration: Option<Duration>,
-    /// Target logical operations per second.
-    #[arg(long, default_value = "10")]
-    rate: NonZeroU32,
+    /// Target operations per second (default: 10 ER writes or 1 lifecycle start).
+    #[arg(long)]
+    rate: Option<NonZeroU32>,
     /// Maximum concurrent logical operations.
     #[arg(long, default_value = "4")]
     concurrency: NonZeroUsize,
-    /// Require confirmed execution in addition to RPC acceptance.
+    /// Require confirmed ER writes. Lifecycle always checks confirmed state.
     #[arg(long)]
     confirm: bool,
 }
 
 impl LoadOptions {
+    fn rate(&self, default: NonZeroU32) -> NonZeroU32 {
+        self.rate.unwrap_or(default)
+    }
+
     fn limit(&self) -> Result<redsuite_core::runner::Limit> {
         use redsuite_core::runner::Limit;
 
@@ -251,6 +263,13 @@ impl Cli {
             target.as_ref().ok(),
             *stop.borrow(),
             started.elapsed(),
+            matches!(
+                &self,
+                Self::Load {
+                    workload: Workload::Lifecycle,
+                    ..
+                }
+            ),
         );
         if selection.json {
             print_json(&report)?;
@@ -271,7 +290,10 @@ impl Cli {
             let session = Session::connect(target, report).await?;
             report.stage("pool", None, None);
             let access = match self {
-                Self::Prepare { accounts, .. } => Access::Prepare(*accounts),
+                Self::Prepare { accounts, lifecycle_cells, .. } => Access::Prepare {
+                    accounts: *accounts,
+                    lifecycle_cells: *lifecycle_cells,
+                },
                 _ => Access::Existing,
             };
             let pool = Pool::open(selection, &session, access)?;
@@ -283,17 +305,19 @@ impl Cli {
         };
 
         // Traffic owns its stop-and-drain path; all other sends are journaled.
-        if let Self::Load {
-            workload: Workload::ErWrite,
-            options,
-            ..
-        } = self
-        {
-            let setup = pool.require(&session, Role::Load, report);
-            if let Some(cells) = cancellable(stop, setup).await? {
-                load::run(&session, cells, options, stop.clone(), report).await?;
-            }
-            return Ok(());
+        if let Self::Load { workload, options, .. } = self {
+            return match workload {
+                Workload::ErWrite => {
+                    let setup = pool.require(&session, Role::Load, report);
+                    if let Some(cells) = cancellable(stop, setup).await? {
+                        load::run(&session, cells, options, stop.clone(), report).await?;
+                    }
+                    Ok(())
+                }
+                Workload::Lifecycle => {
+                    lifecycle::run(&session, &mut pool, options, stop, report).await
+                }
+            };
         }
         cancellable(stop, async {
             match self {

@@ -17,6 +17,7 @@ use serde_with::{serde_as, DisplayFromStr};
 use signature::Signature;
 
 use crate::{
+    lifecycle::{Traffic as LifecycleTraffic, Unfinished},
     load::Traffic,
     pool::Readiness,
     target::{Binding, Target},
@@ -187,6 +188,10 @@ pub(crate) struct Report {
     pub(crate) readiness: Vec<Readiness>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) traffic: Option<Traffic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) lifecycle: Option<LifecycleTraffic>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unfinished: Vec<Unfinished>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     evidence: Vec<Evidence>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -212,6 +217,8 @@ impl Report {
             manifest: None,
             readiness: Vec::new(),
             traffic: None,
+            lifecycle: None,
+            unfinished: Vec::new(),
             evidence: Vec::new(),
             failures: Vec::new(),
         }
@@ -249,7 +256,7 @@ impl Report {
         });
     }
 
-    pub(crate) fn add_failures(&mut self, failures: Vec<Failure>) {
+    pub(crate) fn add_failures(&mut self, failures: impl IntoIterator<Item = Failure>) {
         self.failures.extend(failures);
     }
 
@@ -263,6 +270,7 @@ impl Report {
         target: Option<&Target>,
         interrupted: bool,
         elapsed: Duration,
+        lifecycle_load: bool,
     ) -> ExitCode {
         if let Some(target) = target {
             for failure in &mut self.failures {
@@ -288,10 +296,18 @@ impl Report {
             (_, None) => ("ok", 0),
         };
         self.status = status;
-        if self.command != "prepare"
+        if !self.unfinished.is_empty() && !lifecycle_load {
+            let mut args = selection.command(&["load", "lifecycle"]);
+            args.extend(["--count".into(), "1".into()]);
+            self.next_command = Some(args);
+        } else if self.command != "prepare"
             && self.failures.iter().any(|failure| failure.code == Code::SetupRequired)
         {
-            self.next_command = Some(selection.prepare_command());
+            let mut args = selection.command(&["prepare"]);
+            if lifecycle_load && self.readiness.is_empty() {
+                args.extend(["--lifecycle-cells".into(), "4".into()]);
+            }
+            self.next_command = Some(args);
         }
         ExitCode::from(exit)
     }
@@ -300,6 +316,12 @@ impl Report {
         println!("{} ({:.2}s)", self.status, self.seconds);
         if let Some(traffic) = &self.traffic {
             println!("{traffic}");
+        }
+        if let Some(lifecycle) = &self.lifecycle {
+            println!("{lifecycle}");
+        }
+        for entry in &self.unfinished {
+            eprintln!("{entry}");
         }
         for role in &self.readiness {
             println!("{role}");

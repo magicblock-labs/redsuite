@@ -31,7 +31,7 @@ pub async fn execute<F, Job>(
     mut job: F,
 ) -> Window
 where
-    F: FnMut(u64) -> Job,
+    F: FnMut(u64) -> Option<Job>,
     Job: Future<Output = ()>,
 {
     let started = time::Instant::now();
@@ -69,8 +69,9 @@ where
         if deadline.is_some_and(|deadline| time::Instant::now() >= deadline) {
             break;
         }
+        let Some(next) = job(admitted + 1) else { break };
         admitted += 1;
-        jobs.push(job(admitted));
+        jobs.push(next);
         task::consume_budget().await;
     }
     let drain_started = time::Instant::now();

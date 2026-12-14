@@ -2,10 +2,10 @@ use anyhow::{anyhow, ensure, Context};
 use instruction::Instruction;
 use pubkey::Pubkey;
 use redsuite_core::{
-    api::{check_write_lockout, SendError},
+    api::{check_write_lockout, AccountWatch, SendError},
     dlp::DELEGATION_PROGRAM_ID,
     programs::{CellHeader, SettlementMode, REDLINE},
-    receipt::CommitWatch,
+    receipt::{CommitReceipt, CommitWatch},
     Account, Result,
 };
 use signature::Signature;
@@ -143,15 +143,10 @@ impl Smoke<'_> {
         let written = self.write(Chain::Base, marker).await?;
 
         self.report.stage("base_update_on_er", Some(Chain::Er), Some(self.key));
-        let outcome = watch
-            .until(
-                "watched ER account did not follow the base write",
-                |images| {
-                    let account = images[0].as_ref().context("account absent")?;
-                    matches_image(account, REDLINE.id(), &written)
-                },
-            )
-            .await;
+        let outcome = watched_image(&mut watch, |account| {
+            matches_image(account, REDLINE.id(), &written)
+        })
+        .await;
         self.report.observe(watch.last_slot(), outcome.is_ok().then_some(marker));
         outcome.context(Code::CheckFailed)
     }
@@ -172,8 +167,7 @@ impl Smoke<'_> {
         let receipt = watch.receipt(&signature).await?;
         self.report.signed(receipt.signature);
         self.report.observe(None, None);
-        receipt.check_success("settlement").context(Code::CheckFailed)?;
-        receipt.check_accounts(&[self.key], undelegate).context(Code::CheckFailed)?;
+        check_receipt(&receipt, self.key, undelegate)?;
         for signature in receipt.base_signatures {
             self.report.stage(
                 "settlement_base_confirmation",
@@ -251,6 +245,23 @@ impl Smoke<'_> {
             .await
             .context(Code::CheckFailed)
     }
+}
+
+pub(crate) async fn watched_image(
+    watch: &mut AccountWatch,
+    check: impl Fn(&Account) -> Result<()>,
+) -> Result<()> {
+    watch
+        .until(
+            "watched ER account did not follow the base write",
+            |images| check(images[0].as_ref().context("account absent")?),
+        )
+        .await
+}
+
+pub(crate) fn check_receipt(receipt: &CommitReceipt, cell: Pubkey, undelegate: bool) -> Result<()> {
+    receipt.check_success("settlement").context(Code::CheckFailed)?;
+    receipt.check_accounts(&[cell], undelegate).context(Code::CheckFailed)
 }
 
 fn value(account: &Account) -> Result<u64> {

@@ -2,7 +2,11 @@ use instruction::Instruction as SolanaInstruction;
 use pubkey::Pubkey;
 use sdk::{
     consts::EXTERNAL_UNDELEGATE_DISCRIMINATOR,
-    cpi::{delegate_account, undelegate_account, DelegateAccounts, DelegateConfig},
+    cpi::{
+        delegate_account, delegate_account_with_actions, undelegate_account, DelegateAccounts,
+        DelegateConfig,
+    },
+    dlp_api::compact::ClearText,
     utils::create_pda,
 };
 use solana_program::{
@@ -20,7 +24,7 @@ use wincode::{
     SchemaRead,
 };
 
-use crate::{CellHeader, CellId, HashState, Instruction, Operation, UndelegationOutcome};
+use crate::{CellHeader, CellId, HashState, Instruction, Operation, Program, UndelegationOutcome};
 
 mod settlement;
 
@@ -48,6 +52,21 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
             accounts,
             id,
             DelegateConfig { validator, commit_frequency_ms },
+            false,
+        ),
+        Instruction::DelegateWithIncrement {
+            id,
+            validator,
+            commit_frequency_ms,
+        } => delegate(
+            program_id,
+            accounts,
+            id,
+            DelegateConfig {
+                validator: Some(validator),
+                commit_frequency_ms,
+            },
+            true,
         ),
         Instruction::Resize { space } => resize(program_id, accounts, space as usize),
         Instruction::Execute { operations, .. } => run(program_id, accounts, &operations),
@@ -316,6 +335,7 @@ fn delegate(
     accounts: &[AccountInfo],
     id: CellId,
     config: DelegateConfig,
+    increment: bool,
 ) -> ProgramResult {
     let [payer, pda, owner_program, buffer, delegation_record, delegation_metadata, delegation_program, system_program, authority] =
         accounts
@@ -333,25 +353,33 @@ fn delegate(
     if cell.id != id {
         return Err(ProgramError::InvalidSeeds);
     }
+    let accounts = DelegateAccounts {
+        payer,
+        pda,
+        owner_program,
+        buffer,
+        delegation_record,
+        delegation_metadata,
+        delegation_program,
+        system_program,
+    };
+    let seeds: &[&[u8]] = &[CellId::SEED, id.authority.as_ref(), &id.index.to_le_bytes()];
+    if increment {
+        let action = Program::at(*program_id).batch().add(&[*pda.key], 1).build();
+        return delegate_account_with_actions(
+            accounts,
+            seeds,
+            config,
+            vec![action].cleartext(),
+            &[],
+        );
+    }
     let delegate = if config.validator == Some(sdk_ids::system_program::ID) {
         sdk::cpi::delegate_account_with_any_validator
     } else {
         delegate_account
     };
-    delegate(
-        DelegateAccounts {
-            payer,
-            pda,
-            owner_program,
-            buffer,
-            delegation_record,
-            delegation_metadata,
-            delegation_program,
-            system_program,
-        },
-        &[CellId::SEED, id.authority.as_ref(), &id.index.to_le_bytes()],
-        config,
-    )
+    delegate(accounts, seeds, config)
 }
 
 fn resize(program_id: &Pubkey, accounts: &[AccountInfo], space: usize) -> ProgramResult {
