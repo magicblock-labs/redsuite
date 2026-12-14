@@ -12,6 +12,7 @@ pub const ENV_VARS: &[(&str, &str)] = &[
         "the verifier binary for replicated topologies (else beside the ER \
          binary, else on PATH)",
     ),
+    (topology::ESPL_SO_ENV, "eSPL program to load on a managed base (default: clone from the base RPC source)"),
     ("MAGICBLOCK_BIN", "the operator CLI (else beside the ER binary)"),
     (
         "MAGICBLOCK_CALCULATOR_SO",

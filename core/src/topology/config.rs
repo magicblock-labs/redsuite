@@ -16,6 +16,7 @@ use magicblock_config::{
 };
 use pubkey::Pubkey;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use signer::Signer;
 use tracing::warn;
 use url::Url;
@@ -126,6 +127,16 @@ pub fn redline_loader_v3_pair() -> [(Pubkey, Pubkey); 2] {
         .0;
         (id, authority)
     })
+}
+
+pub const ESPL_SO_ENV: &str = "REDSUITE_ESPL_SO";
+
+pub(super) fn espl_fixture() -> Result<Option<(PathBuf, String)>> {
+    let Some(path) = env::var_os(ESPL_SO_ENV) else { return Ok(None) };
+    let path = PathBuf::from(path);
+    let bytes =
+        fs::read(&path).with_context(|| format!("reading {ESPL_SO_ENV}={}", path.display()))?;
+    Ok(Some((path, format!("{:x}", Sha256::digest(bytes)))))
 }
 
 pub const CLONE_URL_ENV: &str = "REDSUITE_CLONE_URL";
@@ -269,6 +280,7 @@ pub(super) struct BasePlan {
     pub(super) ledger: PathBuf,
     pub(super) genesis_accounts: PathBuf,
     pub(super) clone_url: Url,
+    pub(super) espl_digest: Option<String>,
     // (program id, .so, upgrade authority) preloaded as loader-v3 programs
     pub(super) upgradeable_v3: Vec<(Pubkey, PathBuf, Pubkey)>,
     // (program id, .so) loaded via --bpf-program; redline gets its aliases
@@ -305,6 +317,10 @@ impl BasePlan {
                 upgradeable_v3.push((id, redline_so.clone(), authority));
             }
         }
+        let espl_digest = espl_fixture()?.map(|(path, digest)| {
+            upgradeable_v3.push((EATA_PROGRAM_ID, path, Pubkey::default()));
+            digest
+        });
         let staged = base_programs(er_bin);
         Ok(Self {
             bin,
@@ -314,6 +330,7 @@ impl BasePlan {
             ledger: stack_dir.join("base-ledger"),
             genesis_accounts: stack_dir.join("genesis-accounts"),
             clone_url,
+            espl_digest,
             upgradeable_v3,
             bpf_programs: staged.bpf,
             loaded_fixtures: staged.loaded_fixtures,
@@ -337,7 +354,9 @@ impl BasePlan {
             cmd.arg("--clone").arg(id.to_string());
         }
         for id in CLONED_UPGRADEABLE_PROGRAMS {
-            cmd.arg("--clone-upgradeable-program").arg(id.to_string());
+            if *id != EATA_PROGRAM_ID || self.espl_digest.is_none() {
+                cmd.arg("--clone-upgradeable-program").arg(id.to_string());
+            }
         }
         for id in CLONED_LEGACY_PROGRAMS {
             cmd.arg("--clone").arg(id.to_string());

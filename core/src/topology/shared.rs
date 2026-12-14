@@ -43,6 +43,8 @@ async fn ensure_base(config: ExecutionConfig) -> Result<StackState> {
                 && state.base_grpc_port != 0
                 && base_healthy(&state).await =>
         {
+            let digest = config::espl_fixture()?.map(|(_, digest)| digest);
+            ensure!(state.espl_digest == digest, "running base has a different eSPL program; use a fresh REDSUITE_STACK_DIR or run `redsuite stack down`");
             Ok(state)
         }
         stale => {
@@ -131,6 +133,7 @@ async fn boot_base(config: ExecutionConfig) -> Result<StackState> {
             .map(|reserved| reserved.to_bytes().to_vec())
             .collect(),
         clone_url: plan.clone_url.clone(),
+        espl_digest: plan.espl_digest,
         base_programs: plan.loaded_fixtures,
     };
     if let Err(error) = await_base_ready(&state, &base_log, config).await {

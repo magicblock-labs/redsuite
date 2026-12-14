@@ -2,8 +2,9 @@ use std::{slice, time::Duration};
 
 use account::Account;
 use anyhow::{ensure, Context};
+use instruction::{AccountMeta, Instruction};
 use pubkey::Pubkey;
-use redsuite_core::{dlp, system, wait, ChainCtx, Result};
+use redsuite_core::{dlp, system, topology::ESPL_SO_ENV, wait, ChainCtx, ErCtx, Result};
 use sdk::spl::{builders::WithdrawThroughDelegatedShuttleWithMergeBuilder, find_rent_pda};
 use signer::Signer;
 use tokio::time;
@@ -79,9 +80,74 @@ impl Case {
     }
 }
 
+/// The withdrawal schedules one 100,000-CU close at 50,000 micro-lamports per CU.
+const SHUTTLE_CLOSE_FEE: u64 = 5_000;
+
+struct ShuttleFees {
+    payer: Pubkey,
+    vault: Pubkey,
+}
+
+impl ShuttleFees {
+    async fn prepare(tokens: &ProjectedTokenLifecycle) -> Result<Option<Self>> {
+        if std::env::var_os(ESPL_SO_ENV).is_none() {
+            return Ok(None);
+        }
+        let validator = tokens.er.identity();
+        let program = spl::eata_program();
+        let payer =
+            Pubkey::find_program_address(&[b"shuttle-close-fee", validator.as_ref()], &program).0;
+        let record = dlp::delegation_record_pda(&payer);
+        if tokens.base.account(&record).await?.is_none() {
+            let operator = tokens.payer.pubkey();
+            // eSPL DelegateShuttleFeePayer takes the validator identity as its payload.
+            let delegate = Instruction {
+                program_id: program,
+                accounts: vec![
+                    AccountMeta::new(operator, true),
+                    AccountMeta::new(payer, false),
+                    AccountMeta::new_readonly(program, false),
+                    AccountMeta::new(dlp::delegate_buffer_pda(&payer, &program), false),
+                    AccountMeta::new(record, false),
+                    AccountMeta::new(dlp::delegation_metadata_pda(&payer), false),
+                    AccountMeta::new_readonly(dlp::dlp_id(), false),
+                    AccountMeta::new_readonly(system::system_id(), false),
+                ],
+                data: [&[210][..], validator.as_ref()].concat(),
+            };
+            tokens
+                .base
+                .submit_and_confirm(
+                    &tokens.payer,
+                    &[system::transfer(&operator, &payer, 10_000_000), delegate],
+                )
+                .await
+                .context("provisioning eSPL shuttle close fee payer")?;
+        }
+        tokens.er.await_delegated(&payer, "shuttle close fee payer").await?;
+        Ok(Some(Self {
+            payer,
+            vault: dlp::magic_fee_vault_pda(&validator),
+        }))
+    }
+
+    async fn balances(&self, er: &ErCtx) -> Result<(u64, u64)> {
+        let accounts = er.accounts(&[self.payer, self.vault]).await?;
+        let [Some(payer), Some(vault)] = accounts.as_slice() else {
+            anyhow::bail!(
+                "missing eSPL shuttle fee payer {} or Magic fee vault {}",
+                self.payer,
+                self.vault
+            );
+        };
+        Ok((payer.lamports, vault.lamports))
+    }
+}
+
 /// Tracks overlay claims and additional base tokens separately from the shared fixture supply.
 pub(super) struct MagicAtas<'a> {
     tokens: &'a ProjectedTokenLifecycle,
+    shuttle_fees: Option<ShuttleFees>,
     source_balance: u64,
     extra_base: u64,
     extra_claims: u64,
@@ -93,6 +159,7 @@ impl MagicAtas<'_> {
     pub(super) async fn run(tokens: &ProjectedTokenLifecycle) -> Result<()> {
         let mut suite = MagicAtas {
             tokens,
+            shuttle_fees: ShuttleFees::prepare(tokens).await?,
             source_balance: amount(&tokens.er, &tokens.wallets[1].ata).await?,
             extra_base: 0,
             extra_claims: 0,
@@ -324,6 +391,10 @@ impl MagicAtas<'_> {
     async fn withdraw(&mut self, destination: &Wallet, transparent: bool) -> Result<()> {
         let tokens = self.tokens;
         let er = &tokens.er;
+        let fee_before = match &self.shuttle_fees {
+            Some(fees) => Some((fees, fees.balances(er).await?)),
+            None => None,
+        };
         let shuttle = WithdrawThroughDelegatedShuttleWithMergeBuilder {
             payer: tokens.payer.pubkey(),
             owner: destination.owner.pubkey(),
@@ -366,6 +437,17 @@ impl MagicAtas<'_> {
             ensure!(
                 tokens.base.account(&destination.eata).await?.map(|a| a.owner)
                     == Some(dlp::dlp_id())
+            );
+        }
+        if let Some((fees, (payer_before, vault_before))) = fee_before {
+            let (payer_after, vault_after) = fees.balances(er).await?;
+            ensure!(
+                payer_before.checked_sub(payer_after) == Some(SHUTTLE_CLOSE_FEE),
+                "shuttle close fee payer balance changed from {payer_before} to {payer_after}"
+            );
+            ensure!(
+                vault_after.checked_sub(vault_before) == Some(SHUTTLE_CLOSE_FEE),
+                "shuttle close fee vault balance changed from {vault_before} to {vault_after}"
             );
         }
         self.source_balance -= RECEIVE;
