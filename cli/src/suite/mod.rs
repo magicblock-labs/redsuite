@@ -45,7 +45,10 @@ impl Lane {
         let started = Instant::now();
         let label = self.group.map_or("fresh", |group| group.label);
         let group = match (self.group, base) {
-            (Some(spec), Ok(base)) => Some(GroupEr::boot(spec, base).await),
+            (Some(spec), Ok(base)) => {
+                let yellowstone = self.entries.iter().any(|entry| entry.needs_yellowstone);
+                Some(GroupEr::boot(spec, base, yellowstone).await)
+            }
             _ => None,
         };
         if let Some(Err(error)) = &group {

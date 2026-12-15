@@ -13,6 +13,8 @@ macro_rules! signal_scenario {
         }
 
         impl Scenario for $name {
+            const NEEDS_YELLOWSTONE: bool = true;
+
             async fn setup(base: Rc<BaseCtx>, er: ErCtx, _: ()) -> Result<Self> {
                 Ok(Self { base, er })
             }
@@ -110,16 +112,20 @@ async fn outcomes(base: Rc<BaseCtx>, er: ErCtx) -> Result<()> {
         channels.submit_failure(&mut fixture, &instructions, &error).await?;
     ensure!(failed.outcome(&fixture.er).await? == slot);
     let observed = channels.control_with_probe(&mut fixture, 9_103, &[], Some(&probe)).await?;
-    let findings = [("signature", ""), ("logs", "validator#1889: "), ("failures", "")]
-        .into_iter()
-        .filter(|(channel, _)| !observed.contains(channel))
-        .map(|(channel, issue)| {
-            format!(
-                "{issue}failed execution/{channel}: no diagnostic for {}",
-                failed.signature
-            )
-        })
-        .collect();
+    let findings = [
+        (observed.signature, "signature", ""),
+        (observed.logs, "logs", "validator#1889: "),
+        (observed.yellowstone, "failures", ""),
+    ]
+    .into_iter()
+    .filter(|(seen, _, _)| !seen)
+    .map(|(_, channel, issue)| {
+        format!(
+            "{issue}failed execution/{channel}: no diagnostic for {}",
+            failed.signature
+        )
+    })
+    .collect();
     channels.control(&mut fixture, 9_105, &[cold]).await?;
     finish(findings)
 }

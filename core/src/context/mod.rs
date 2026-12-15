@@ -6,6 +6,7 @@ use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     future::Future,
+    net::SocketAddr,
     path::PathBuf,
     rc::{Rc, Weak},
     result,
@@ -183,6 +184,7 @@ impl BaseCtx {
 pub struct ErCtx {
     api: Api,
     metrics: MetricsCollector,
+    yellowstone: Option<SocketAddr>,
     identity: Pubkey,
     blockhash: Rc<BlockhashCache>,
     pub(crate) pid: u32,
@@ -192,6 +194,10 @@ pub struct ErCtx {
 }
 
 impl ErCtx {
+    pub fn yellowstone_addr(&self) -> Option<SocketAddr> {
+        self.yellowstone
+    }
+
     pub(crate) fn owner(&self) -> Option<Rc<Mutex<PrivateEr>>> {
         self.owner.as_ref().and_then(Weak::upgrade)
     }
@@ -252,12 +258,14 @@ impl ErCtx {
         rpc_url: Url,
         ws_url: Url,
         metrics_url: Url,
+        yellowstone: Option<SocketAddr>,
         identity: Pubkey,
         pid: u32,
     ) -> Self {
         Self {
             api: Api::new(rpc_url, ws_url),
             metrics: MetricsCollector::new(metrics_url),
+            yellowstone,
             identity,
             blockhash: Rc::new(BlockhashCache::new(ER_BLOCKHASH_TTL)),
             pid,
@@ -318,6 +326,7 @@ impl ErCtx {
             endpoints.rpc.clone(),
             endpoints.ws.clone(),
             endpoints.metrics.clone(),
+            None,
             identity.identity.parse()?,
             0,
         ))

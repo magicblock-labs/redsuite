@@ -1,6 +1,7 @@
 use super::{Fixture, OBSERVE, TIMEOUT};
 use account::Account;
 use anyhow::{bail, ensure, Context};
+use futures_util::stream;
 use instruction::Instruction;
 use json::{JsonContainerTrait, JsonValueTrait, Value};
 use message::{Message, VersionedMessage};
@@ -12,12 +13,19 @@ use redsuite_core::{
     transport::wsraw::RawWs,
     wait, ChainCtx, Result,
 };
+use signature::Signature;
 use signer::Signer;
-use std::{collections::BTreeSet, time::Duration};
-use tokio::time::Instant;
+use std::{net::SocketAddr, time::Duration};
+use tokio::time::{sleep, timeout, Instant};
+use tonic::Streaming;
+use yellowstone_grpc_proto::geyser::{
+    geyser_client::GeyserClient, subscribe_update::UpdateOneof, SubscribeRequest,
+    SubscribeRequestFilterTransactions, SubscribeRequestPing, SubscribeUpdate,
+    SubscribeUpdateTransaction,
+};
 
 pub(super) struct Probe {
-    signature: String,
+    signature: Signature,
     subscription: u64,
     error: Option<TransactionError>,
 }
@@ -25,10 +33,30 @@ pub(super) struct Probe {
 impl Probe {
     pub(super) fn new(tx: &Signed, subscription: u64, error: Option<TransactionError>) -> Self {
         Self {
-            signature: tx.signature.to_string(),
+            signature: tx.signature,
             subscription,
             error,
         }
+    }
+
+    fn check_error(&self, actual: TransactionError) -> Result<()> {
+        let expected = self
+            .error
+            .as_ref()
+            .context("admission rejection reported an execution outcome")?;
+        ensure!(
+            &actual == expected,
+            "wrong diagnostic: expected {expected:?}, observed {actual:?}"
+        );
+        Ok(())
+    }
+
+    fn check_ws_error(&self, value: &Value) -> Result<()> {
+        ensure!(
+            !value.is_null(),
+            "failure notification omitted its error (#261)"
+        );
+        self.check_error(json::from_value(value)?)
     }
 }
 
@@ -37,81 +65,158 @@ struct Stream {
     subscription: u64,
 }
 
+impl Stream {
+    async fn recv(&mut self, method: &str) -> Result<Value> {
+        let (actual, id, payload) = self.ws.recv_notification().await?;
+        ensure!(
+            actual == method && id == self.subscription,
+            "expected {method} for subscription {}, got {actual} for {id}",
+            self.subscription
+        );
+        Ok(payload)
+    }
+}
+
 pub(super) struct Channels {
     accounts: Stream,
     logs: Stream,
-    failures: Stream,
+    failures: Streaming<SubscribeUpdate>,
     signatures: RawWs,
 }
 
-#[derive(Default)]
-struct Evidence {
-    recovered: BTreeSet<&'static str>,
-    probe: BTreeSet<&'static str>,
-}
+const FAILURE_FILTER: &str = "failures";
 
-const CONTROL_CHANNELS: [&str; 3] = ["account", "logs", "signature"];
+#[derive(Default)]
+pub(super) struct FailureSignals {
+    pub(super) logs: bool,
+    pub(super) signature: bool,
+    pub(super) yellowstone: bool,
+}
 
 pub(super) fn account_image(value: &Value) -> Result<Account> {
     decode_account(json::from_value(value)?)
 }
 
-fn failure(value: &Value, expected: Option<&TransactionError>) -> Result<()> {
-    ensure!(
-        !value.is_null(),
-        "failure notification omitted its error (#261)"
-    );
-    let actual: TransactionError = json::from_value(value)?;
-    if let Some(expected) = expected {
-        ensure!(
-            actual == *expected,
-            "wrong diagnostic: expected {expected:?}, observed {actual:?}"
-        );
-    }
-    Ok(())
-}
-
-impl Evidence {
-    fn record(&mut self, channel: &'static str, control: bool) {
-        if control {
-            self.recovered.insert(channel);
-        } else {
-            self.probe.insert(channel);
+async fn subscribe_failures(addr: SocketAddr) -> Result<Streaming<SubscribeUpdate>> {
+    const READY_PING: i32 = 1;
+    let filters = SubscribeRequest {
+        transactions: [(
+            FAILURE_FILTER.into(),
+            SubscribeRequestFilterTransactions {
+                failed: Some(true),
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let ping = SubscribeRequest {
+        ping: Some(SubscribeRequestPing { id: READY_PING }),
+        ..Default::default()
+    };
+    let mut client = GeyserClient::connect(format!("http://{addr}")).await?;
+    // A finite request stream installs the filter, checks readiness, then half-closes.
+    let mut updates = client.subscribe(stream::iter([filters, ping])).await?.into_inner();
+    loop {
+        let update = updates.message().await?.context("Yellowstone closed before readiness")?;
+        match update.update_oneof {
+            Some(UpdateOneof::Pong(pong)) if pong.id == READY_PING => return Ok(updates),
+            Some(UpdateOneof::Ping(_)) => {}
+            _ => bail!("unexpected Yellowstone update before failure probe"),
         }
     }
+}
 
-    fn missing(&self) -> Vec<&'static str> {
-        CONTROL_CHANNELS
-            .into_iter()
-            .filter(|channel| !self.recovered.contains(channel))
-            .collect()
+fn check_failure(tx: SubscribeUpdateTransaction, probe: Option<&Probe>) -> Result<()> {
+    let tx = tx.transaction.context("Yellowstone omitted the failed transaction")?;
+    let signature = Signature::try_from(tx.signature.as_slice())
+        .context("invalid signature in Yellowstone transaction")?;
+    let probe = probe.filter(|probe| probe.signature == signature).with_context(|| {
+        format!("failure stream reported a legitimate or unrelated transaction (#261): {signature}")
+    })?;
+    let error = tx
+        .meta
+        .and_then(|meta| meta.err)
+        .context("Yellowstone omitted the failure error")?;
+    probe.check_error(wincode::deserialize(&error.err).context("decoding Yellowstone error")?)
+}
+
+fn check_logs(value: &Value, control: Signature, probe: Option<&Probe>) -> Result<bool> {
+    let signature: Signature = value["signature"]
+        .as_str()
+        .context("logs signature missing")?
+        .parse()
+        .context("invalid logs signature")?;
+    ensure!(value.get("err").is_some(), "logs omitted terminal result");
+    let has_logs = value["logs"].as_array().is_some_and(|logs| !logs.is_empty());
+    if signature == control {
+        ensure!(value["err"].is_null(), "control logs reported failure");
+        ensure!(
+            has_logs,
+            "logs channel omitted control execution logs (#261)"
+        );
+        return Ok(true);
     }
+    let probe = probe.filter(|probe| probe.signature == signature).with_context(|| {
+        format!("logs channel reported an unrelated/uncommitted outcome (#261): {value}")
+    })?;
+    probe.check_ws_error(&value["err"])?;
+    if matches!(probe.error, Some(TransactionError::InstructionError(..))) {
+        ensure!(
+            has_logs,
+            "logs channel omitted failed execution logs (#261)"
+        );
+    }
+    Ok(false)
+}
+
+fn check_signature(id: u64, value: &Value, watch: u64, probe: Option<&Probe>) -> Result<bool> {
+    ensure!(
+        value.get("err").is_some(),
+        "signature channel omitted terminal result"
+    );
+    if id == watch {
+        ensure!(value["err"].is_null(), "control signature reported failure");
+        return Ok(true);
+    }
+    let probe = probe.filter(|probe| probe.subscription == id).with_context(|| {
+        format!("signature channel reported an unexpected outcome (#261): {value}")
+    })?;
+    probe.check_ws_error(&value["err"])?;
+    Ok(false)
 }
 
 impl Channels {
     pub(super) async fn open(fixture: &Fixture) -> Result<Self> {
         let url = fixture.er.ws_url();
-        let (mut accounts, mut logs, mut failures, signatures) = tokio::try_join!(
+        let addr = fixture
+            .er
+            .yellowstone_addr()
+            .context("leader Yellowstone listener is disabled")?;
+        let key = &fixture.keys[1];
+        let (accounts, logs, signatures, failures) = tokio::try_join!(
+            async {
+                let mut ws = RawWs::connect(url).await?;
+                let subscription = ws.account_subscribe(key).await?;
+                Ok(Stream { ws, subscription })
+            },
+            async {
+                let mut ws = RawWs::connect(url).await?;
+                let subscription = ws.logs_subscribe_mentions(key).await?;
+                Ok(Stream { ws, subscription })
+            },
             RawWs::connect(url),
-            RawWs::connect(url),
-            RawWs::connect(url),
-            RawWs::connect(url),
-        )?;
-        let (account, log, failed) = tokio::try_join!(
-            accounts.account_subscribe(&fixture.keys[1]),
-            logs.logs_subscribe_mentions(&fixture.keys[1]),
-            failures.transaction_failure_subscribe(),
+            async {
+                timeout(TIMEOUT, subscribe_failures(addr))
+                    .await
+                    .context("timed out subscribing to Yellowstone failures")?
+                    .context("subscribing to leader Yellowstone failures")
+            },
         )?;
         Ok(Self {
-            accounts: Stream {
-                ws: accounts,
-                subscription: account,
-            },
-            logs: Stream { ws: logs, subscription: log },
-            failures: Stream {
-                ws: failures,
-                subscription: failed,
-            },
+            accounts,
+            logs,
+            failures,
             signatures,
         })
     }
@@ -187,7 +292,7 @@ impl Channels {
         nonce: u64,
         inputs: &[Pubkey],
         probe: Option<&Probe>,
-    ) -> Result<BTreeSet<&'static str>> {
+    ) -> Result<FailureSignals> {
         self.write(fixture, nonce, inputs, probe, OBSERVE).await
     }
 
@@ -198,7 +303,7 @@ impl Channels {
         inputs: &[Pubkey],
         probe: Option<&Probe>,
         grace: Duration,
-    ) -> Result<BTreeSet<&'static str>> {
+    ) -> Result<FailureSignals> {
         let message = fixture.message(nonce, 1, inputs).await?;
         let control = Signed::from_versioned(
             &fixture.er,
@@ -210,115 +315,74 @@ impl Channels {
         let watch = self.watch(&control).await?;
         fixture.check_signed_control(&control, 1, 1, false).await?;
         let image = fixture.expected[1].as_ref().context("control image missing")?;
-        self.observe(&control, watch, image, probe, grace).await
+        self.observe(control.signature, watch, image, probe, grace).await
     }
 
     async fn observe(
         &mut self,
-        control: &Signed,
+        control: Signature,
         watch: u64,
         image: &Account,
         probe: Option<&Probe>,
         grace: Duration,
-    ) -> Result<BTreeSet<&'static str>> {
-        let control = control.signature.to_string();
-        let mut evidence = Evidence::default();
-        let mut deadline = Instant::now() + TIMEOUT;
+    ) -> Result<FailureSignals> {
+        let (mut account_seen, mut logs_seen, mut signature_seen) = (false, false, false);
+        let mut failures = FailureSignals::default();
         let mut settling = false;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let (channel, notification) = tokio::select! {
-                frame = self.accounts.ws.next_notification(remaining) => ("account", frame?),
-                frame = self.logs.ws.next_notification(remaining) => ("logs", frame?),
-                frame = self.signatures.next_notification(remaining) => ("signature", frame?),
-                frame = self.failures.ws.next_notification(remaining) => ("failures", frame?),
-            };
-            let Some((method, id, payload)) = notification else { break };
-            let value = &payload["value"];
-            let is_control = match channel {
-                "account" => {
-                    ensure!(method == "accountNotification" && id == self.accounts.subscription);
-                    let actual = account_image(value)?;
+        let deadline = sleep(TIMEOUT);
+        tokio::pin!(deadline);
+        while Instant::now() < deadline.deadline() {
+            tokio::select! {
+                _ = &mut deadline => break,
+                notification = self.accounts.recv("accountNotification") => {
+                    let actual = account_image(&notification?["value"])?;
                     ensure!(actual == *image, "account channel reported an uncommitted image (#261): expected {image:?}, observed {actual:?}");
-                    true
+                    account_seen = true;
                 }
-                "logs" => {
-                    ensure!(method == "logsNotification" && id == self.logs.subscription);
-                    let signature =
-                        value["signature"].as_str().context("logs signature missing")?;
-                    ensure!(value.get("err").is_some(), "logs omitted terminal result");
-                    if signature == control {
-                        ensure!(value["err"].is_null(), "control logs reported failure");
-                        ensure!(
-                            value["logs"].as_array().is_some_and(|logs| !logs.is_empty()),
-                            "logs channel omitted control execution logs (#261)"
-                        );
-                        true
-                    } else if let Some(probe) = probe.filter(|probe| probe.signature == signature) {
-                        failure(&value["err"], probe.error.as_ref())?;
-                        if matches!(probe.error, Some(TransactionError::InstructionError(..))) {
-                            ensure!(
-                                value["logs"].as_array().is_some_and(|logs| !logs.is_empty()),
-                                "logs channel omitted failed execution logs (#261)"
-                            );
-                        }
-                        false
-                    } else {
-                        bail!("logs channel reported an unrelated/uncommitted outcome (#261): {payload}");
-                    }
+                notification = self.logs.recv("logsNotification") => {
+                    let control = check_logs(&notification?["value"], control, probe)?;
+                    logs_seen |= control;
+                    failures.logs |= !control;
                 }
-                "signature" => {
+                notification = self.signatures.recv_notification() => {
+                    let (method, id, payload) = notification?;
                     ensure!(method == "signatureNotification");
-                    ensure!(
-                        value.get("err").is_some(),
-                        "signature channel omitted terminal result"
-                    );
-                    if id == watch {
-                        ensure!(value["err"].is_null(), "control signature reported failure");
-                        true
-                    } else if let Some(probe) = probe.filter(|probe| probe.subscription == id) {
-                        failure(&value["err"], probe.error.as_ref())?;
-                        false
-                    } else {
-                        bail!("signature channel reported an unexpected outcome (#261): {payload}");
-                    }
+                    let control = check_signature(id, &payload["value"], watch, probe)?;
+                    signature_seen |= control;
+                    failures.signature |= !control;
                 }
-                "failures" => {
-                    ensure!(
-                        method == "transactionFailureNotification"
-                            && id == self.failures.subscription
-                    );
-                    let signature =
-                        payload["signature"].as_str().context("failure signature missing")?;
-                    let probe = probe.filter(|probe| probe.signature == signature).context(
-                        "failure stream reported a legitimate or unrelated transaction (#261)",
-                    )?;
-                    failure(&payload["error"], probe.error.as_ref())?;
-                    false
+                message = self.failures.message() => {
+                    let update = message?.context("Yellowstone failure stream disconnected")?;
+                    let tx = match update.update_oneof {
+                        Some(UpdateOneof::Transaction(tx)) => tx,
+                        Some(UpdateOneof::Ping(_)) => continue,
+                        _ => bail!("unexpected update on Yellowstone failure stream"),
+                    };
+                    ensure!(update.filters == [FAILURE_FILTER], "wrong Yellowstone filter labels");
+                    check_failure(tx, probe)?;
+                    failures.yellowstone = true;
                 }
-                _ => unreachable!(),
-            };
-            evidence.record(channel, is_control);
-            if !settling && evidence.missing().is_empty() {
-                deadline = deadline.min(Instant::now() + grace);
+            }
+            if !settling && account_seen && logs_seen && signature_seen {
+                let until = deadline.deadline().min(Instant::now() + grace);
+                deadline.as_mut().reset(until);
                 settling = true;
             }
         }
-        let missing = evidence.missing();
-        ensure!(
-            missing.is_empty(),
-            "legitimate write missing channels {missing:?} (#261)"
-        );
+        if !settling {
+            let missing: Vec<_> =
+                [(account_seen, "account"), (logs_seen, "logs"), (signature_seen, "signature")]
+                    .into_iter()
+                    .filter_map(|(seen, channel)| (!seen).then_some(channel))
+                    .collect();
+            bail!("legitimate write missing channels {missing:?} (#261)");
+        }
         ensure!(
             self.accounts.ws.malformed_frames() == 0
                 && self.logs.ws.malformed_frames() == 0
-                && self.signatures.malformed_frames() == 0
-                && self.failures.ws.malformed_frames() == 0,
+                && self.signatures.malformed_frames() == 0,
             "malformed public notification (#261)"
         );
-        Ok(evidence.probe)
+        Ok(failures)
     }
 }

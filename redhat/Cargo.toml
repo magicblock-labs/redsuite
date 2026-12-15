@@ -37,3 +37,6 @@ pubkey = { workspace = true }
 keypair = { workspace = true }
 signer = { workspace = true }
 solana-instruction-error = { workspace = true }
+solana-transaction-error = { workspace = true, features = ["wincode"] }
+tonic = { workspace = true }
+yellowstone-grpc-proto = { workspace = true }

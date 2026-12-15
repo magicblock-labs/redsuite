@@ -146,10 +146,6 @@ impl RawWs {
         self.unsubscribe(Topic::Slot, subscription).await
     }
 
-    pub async fn transaction_failure_subscribe(&mut self) -> Result<u64> {
-        self.subscribe(Topic::Failure, &NO_PARAMS).await
-    }
-
     pub async fn signature_subscribe(&mut self, signature: &Signature) -> Result<u64> {
         self.subscribe(Topic::Signature, &subscription::signature_params(signature))
             .await
@@ -163,19 +159,20 @@ impl RawWs {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<RawNotification>> {
+        time::timeout(timeout, self.recv_notification()).await.ok().transpose()
+    }
+
+    /// Receives under the caller's deadline, which may also cover other streams.
+    pub async fn recv_notification(&mut self) -> Result<RawNotification> {
         if let Some(notification) = self.queue.pop_front() {
-            return Ok(Some(notification));
+            return Ok(notification);
         }
-        let deadline = Instant::now() + timeout;
         loop {
-            let text = match time::timeout_at(deadline, socket::receive(&mut self.socket)).await {
-                Ok(text) => text.context("ws notification")?,
-                Err(_) => return Ok(None),
-            };
+            let text = socket::receive(&mut self.socket).await.context("ws notification")?;
             match socket::parse(&text).context("ws notification")? {
                 Some(Frame::Notification { method, params }) => {
                     if let Some(notification) = self.decode_notification(method, params) {
-                        return Ok(Some(notification));
+                        return Ok(notification);
                     }
                 }
                 Some(Frame::Reply { result, .. }) => {

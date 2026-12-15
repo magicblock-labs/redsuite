@@ -42,6 +42,8 @@ pub struct DivergenceSignals {
 }
 
 impl Scenario for DivergenceSignals {
+    const NEEDS_YELLOWSTONE: bool = true;
+
     async fn setup(base: Rc<BaseCtx>, er: ErCtx, _: ()) -> Result<Self> {
         wait::retry(
             "leader pruned the genesis cursor before verifier snapshot bootstrap",

@@ -132,6 +132,7 @@ type ScenarioRunner = Box<
 pub struct ScenarioEntry {
     pub short_name: &'static str,
     pub er: Er,
+    pub needs_yellowstone: bool,
     pub explicit_only: bool,
     pub order: u16,
     /// Base-wide setup, deduplicated across selected entries before ER groups start.
@@ -207,6 +208,7 @@ impl ScenarioEntry {
         Self {
             short_name,
             er,
+            needs_yellowstone: S::NEEDS_YELLOWSTONE,
             explicit_only: false,
             order: 0,
             prepare: None,
@@ -242,6 +244,7 @@ impl ScenarioEntry {
         Self {
             short_name,
             er: Er::Fresh,
+            needs_yellowstone: false,
             explicit_only: false,
             order: 0,
             prepare: None,

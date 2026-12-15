@@ -59,6 +59,9 @@ where
     V: Verdict + 'static,
     Options: 'static,
 {
+    /// Enable the managed leader's native Yellowstone listener for this scenario.
+    const NEEDS_YELLOWSTONE: bool = false;
+
     fn setup(base: Rc<BaseCtx>, er: ErCtx, options: Options) -> impl Future<Output = Result<Self>>;
 
     fn run(self) -> impl Future<Output = Result<V>>;

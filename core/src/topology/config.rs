@@ -373,6 +373,7 @@ pub(super) struct ErPorts {
     pub(super) rpc: u16,
     pub(super) metrics: u16,
     pub(super) replication: u16,
+    pub(super) yellowstone: Option<u16>,
 }
 
 pub(super) fn leader_params(
@@ -400,6 +401,9 @@ pub(super) fn leader_params(
     params.engine.replication.allowed_followers =
         allowed_followers.into_iter().map(SerdePubkey).collect();
     settings(&mut params);
+    if let Some(port) = ports.yellowstone {
+        params.aperture.yellowstone_listen = Some(local(port));
+    }
     ensure!(
         storage.matches(&params.engine),
         "ER settings cannot change managed storage paths"
@@ -566,6 +570,7 @@ pub struct ErOptions<'a> {
     pub followers: usize,
     pub settings: Settings,
     pub proxy: Option<&'a Proxy>,
+    pub yellowstone: bool,
 }
 
 impl Default for ErOptions<'_> {
@@ -575,6 +580,7 @@ impl Default for ErOptions<'_> {
             followers: 0,
             settings: Box::new(|_| {}),
             proxy: None,
+            yellowstone: false,
         }
     }
 }

@@ -58,9 +58,13 @@ pub struct GroupEr {
 }
 
 impl GroupEr {
-    pub async fn boot(group: &ErGroup, base: &BaseCtx) -> Result<Self> {
+    pub async fn boot(group: &ErGroup, base: &BaseCtx, yellowstone: bool) -> Result<Self> {
         if let Some(endpoints) = base.config().environment.as_ref().and_then(|env| env.er.as_ref())
         {
+            ensure!(
+                !yellowstone,
+                "scenario requires a managed ER with a Yellowstone listener"
+            );
             return Ok(Self {
                 owner: None,
                 ctx: ErCtx::attach(endpoints).await?,
@@ -70,6 +74,7 @@ impl GroupEr {
         let proxy = if group.proxy { Some(Rc::new(Proxy::spawn(base).await?)) } else { None };
         let mut options = group.options();
         options.proxy = proxy.as_deref();
+        options.yellowstone = yellowstone;
         let er = private_er(base, options).await?;
         er.wait_ready(config::ER_READY_TIMEOUT).await?;
         let mut ctx = er.ctx().clone();
@@ -300,6 +305,7 @@ pub async fn private_er(base: &BaseCtx, options: ErOptions<'_>) -> Result<Privat
     let (rpc_port, ws_port) = ports.pair()?;
     let metrics_port = ports.single()?;
     let replication_port = ports.single()?;
+    let yellowstone = options.yellowstone.then(|| ports.single()).transpose()?;
     let storage = Storage::new(dir.join(format!("er-{}", options.label)));
     storage.clear()?;
     let log = dir.join(format!("er-{}.log", options.label));
@@ -314,6 +320,7 @@ pub async fn private_er(base: &BaseCtx, options: ErOptions<'_>) -> Result<Privat
                 rpc: rpc_port,
                 metrics: metrics_port,
                 replication: replication_port,
+                yellowstone,
             },
             &storage,
             allowed_followers,
@@ -362,6 +369,7 @@ pub async fn private_er(base: &BaseCtx, options: ErOptions<'_>) -> Result<Privat
         er_api.url().clone(),
         format!("ws://127.0.0.1:{ws_port}").parse()?,
         format!("http://127.0.0.1:{metrics_port}").parse()?,
+        plan.params.aperture.yellowstone_listen.map(|addr| addr.0),
         identity_pubkey,
         pid,
     );

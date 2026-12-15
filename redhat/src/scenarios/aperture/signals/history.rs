@@ -65,8 +65,10 @@ async fn ledger_index(base: Rc<BaseCtx>, er: ErCtx) -> Result<()> {
         let observed = channels
             .control_with_probe(&mut fixture, 12_100 + index as u64, &[], Some(&probe))
             .await?;
-        for channel in ["signature", "failures"] {
-            if !observed.contains(channel) {
+        for (seen, channel) in
+            [(observed.signature, "signature"), (observed.yellowstone, "failures")]
+        {
+            if !seen {
                 findings.push(format!(
                     "{label}/{channel}: ledger failure {} has no diagnostic",
                     tx.signature

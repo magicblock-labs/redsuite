@@ -106,7 +106,10 @@ pub async fn run(config: ExecutionConfig, limit: usize) -> Result<()> {
     );
     let base = topology::base_only(config.clone()).await.context("starting base stack")?;
     prepare(selected.iter().map(|(_, entry)| entry), &base).await?;
-    let group = GroupEr::boot(&DEFAULT, &base).await.context("starting continuous ER")?;
+    let yellowstone = selected.iter().any(|(_, entry)| entry.needs_yellowstone);
+    let group = GroupEr::boot(&DEFAULT, &base, yellowstone)
+        .await
+        .context("starting continuous ER")?;
     let outcome = run_rounds(&config, &base, group.ctx(), limit).await;
     outcome.and(group.finish().await)
 }
