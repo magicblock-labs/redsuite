@@ -55,7 +55,7 @@ serde_with = { version = "3", default-features = false, features = ["macros"] }
 thiserror = "2"
 derive_more = { version = "2", default-features = false, features = ["display"] }
 toml = "0.8"
-magicblock-config = { git = "https://github.com/magicblock-labs/magicblock-validator.git", rev = "bbe09e4344cf1ab1ff252cf785b7b747179e7109" }
+magicblock-config = { git = "https://github.com/magicblock-labs/magicblock-validator.git", rev = "e53b5280d956892eadf6b594e7f2ee2c23bb6e5d" }
 json = { package = "sonic-rs", version = "0.5" }
 rand = "0.8"
 base64 = "0.22"

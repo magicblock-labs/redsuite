@@ -2581,14 +2581,14 @@ dependencies = [
 
 [[package]]
 name = "magicblock-config"
-version = "2.0.5"
-source = "git+https://github.com/magicblock-labs/magicblock-validator.git?rev=bbe09e4344cf1ab1ff252cf785b7b747179e7109#bbe09e4344cf1ab1ff252cf785b7b747179e7109"
+version = "2.1.2"
+source = "git+https://github.com/magicblock-labs/magicblock-validator.git?rev=e53b5280d956892eadf6b594e7f2ee2c23bb6e5d#e53b5280d956892eadf6b594e7f2ee2c23bb6e5d"
 dependencies = [
  "clap",
  "derive_more",
  "figment",
  "humantime-serde",
- "magicblock-engine-nucleus 0.26.4",
+ "magicblock-engine-nucleus 0.29.1",
  "serde",
  "serde_with",
  "solana-keypair",
@@ -2664,18 +2664,6 @@ dependencies = [
 
 [[package]]
 name = "magicblock-engine-nucleus"
-version = "0.26.4"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.26.4#8ed0c927180d07e9303a776141a634c8c1b74491"
-dependencies = [
- "serde",
- "serde_with",
- "solana-keypair",
- "solana-pubkey 4.2.0",
- "solana-signer",
-]
-
-[[package]]
-name = "magicblock-engine-nucleus"
 version = "0.28.1"
 source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=0fb9379f3c86905f802e0630a04cc1516e0038e9#0fb9379f3c86905f802e0630a04cc1516e0038e9"
 dependencies = [
@@ -2689,6 +2677,18 @@ dependencies = [
  "tokio-util",
  "tracing",
  "wincode",
+]
+
+[[package]]
+name = "magicblock-engine-nucleus"
+version = "0.29.1"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=002727f6bca7c83148f34c3e95c01acf450a60ae#002727f6bca7c83148f34c3e95c01acf450a60ae"
+dependencies = [
+ "serde",
+ "serde_with",
+ "solana-keypair",
+ "solana-pubkey 4.2.0",
+ "solana-signer",
 ]
 
 [[package]]
