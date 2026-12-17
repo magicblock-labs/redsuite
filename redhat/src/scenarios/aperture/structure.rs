@@ -276,7 +276,7 @@ async fn check_case(
         Mutation::Accounts => {
             let (limit, gate) = match format {
                 Format::Legacy | Format::V0 => (usize::from(u8::MAX), "ParseError"),
-                Format::V1 => (64, "SanitizeError"),
+                Format::V1 => (96, "SanitizeError"), // SIMD-0596
             };
             let count = limit + 1;
             let malformed_keys = keys(&mut malformed);

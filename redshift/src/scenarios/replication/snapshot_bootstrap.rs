@@ -7,9 +7,9 @@ use std::{
     time::Duration,
 };
 
+use account::{AccountMode, AccountSharedData, ReadableAccount};
 use accountsdb::AccountsDB;
 use anyhow::{ensure, Context};
-use engine_account::{AccountMode, AccountSharedData, ReadableAccount};
 use ledger::schema::{blockstore, BlockstoreEntry};
 use magicblock_config::{
     config::LoadableProgram, consts::HEALTHCHECK_ACCOUNT_PUBKEY as SCRATCH, LeaderParams,
@@ -276,7 +276,7 @@ fn non_genesis(archive: &Path, written_at: u64, expected: &Images) -> Result<Opt
             hashes
                 .slot_hashes()
                 .first()
-                .is_some_and(|(slot, hash)| *slot > 0 && *hash != Default::default()),
+                .is_some_and(|entry| entry.slot > 0 && entry.hash != Default::default()),
             "fixture has no nonzero hash-chain anchor"
         );
         let mut owners = topology::local_account_owners().to_vec();

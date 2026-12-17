@@ -6,8 +6,7 @@ use futures_util::{future::try_join_all, TryFutureExt};
 use instruction::{AccountMeta, Instruction};
 use keypair::Keypair;
 use magic_api::instruction::MagicBlockInstruction::{
-    self, CloseEphemeralAccount as Close, CreateEphemeralAccount as Create,
-    ResizeEphemeralAccount as Resize,
+    self, CloseMagicAccount as Close, CreateMagicAccount as Create, ResizeMagicAccount as Resize,
 };
 use pubkey::Pubkey;
 use rand::seq::SliceRandom;
@@ -28,8 +27,8 @@ use redsuite_core::{
     BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
 use sdk::{
-    consts::EPHEMERAL_VAULT_ID,
-    ephemeral_accounts::rent,
+    consts::MAGIC_ACCOUNT_VAULT_ID,
+    magic_accounts::rent,
     spl::builders::{
         DelegateEphemeralAtaBuilder, DepositSplTokensBuilder, InitializeEphemeralAtaBuilder,
         InitializeGlobalVaultBuilder,
@@ -1559,7 +1558,7 @@ impl EphemeralAccountSecurity {
             self.signers[0].pubkey(),
             self.signers[1].pubkey(),
             target.pubkey(),
-            EPHEMERAL_VAULT_ID,
+            MAGIC_ACCOUNT_VAULT_ID,
             self.signers[2].pubkey(),
             self.victim.pubkey(),
         ];

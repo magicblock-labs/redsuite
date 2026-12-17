@@ -1,15 +1,16 @@
 [agave]
-revision = "c9c6f3287e26f24e3476e13e751aebe710191e89"
-version = "4.2.2"
+revision = "889c59a6add6f8f9ee10aa604d8efd93cd788353"
+version = "4.5.0"
+sbf_version = "4.5.0"
 
 [yellowstone]
-version = "15.2.1"
-revision = "2531a8798164d5dd56e9c85664d08056ef7bf645"
+version = "18.0.2"
+revision = "44272796e8475eefa5994e67ca19ddb0012d47f2"
 
 [runtime]
-release = "3.4.0"
-version = "4.2.2-15.2.1-r2"
+release = "runtime-4.5.0-18.0.2-r1"
+version = "4.5.0-18.0.2-r1"
 
 [fixtures]
-release = "3.4.0"
-version = "3.4.0-4.2.2-r2"
+release = "fixtures-4.5.0-r1"
+version = "4.5.0-r1"

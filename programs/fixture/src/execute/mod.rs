@@ -15,10 +15,7 @@ use solana_program::{
     sysvar::Sysvar,
 };
 use system_interface::instruction as system_instruction;
-use wincode::{
-    config::{self, Configuration, DefaultConfig},
-    SchemaRead,
-};
+use wincode::config::{self, Configuration, DefaultConfig};
 
 use crate::{CellHeader, CellId, HashState, Instruction, Operation, UndelegationOutcome};
 
@@ -29,8 +26,8 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
         return undelegate(program_id, accounts, data);
     }
     let mut remaining = data;
-    let instruction =
-        <Instruction as SchemaRead<DefaultConfig>>::get(&mut remaining).map_err(|error| {
+    let instruction = <Instruction as wincode::SchemaRead<DefaultConfig>>::get(&mut remaining)
+        .map_err(|error| {
             msg!("invalid fixture instruction: {}", error);
             ProgramError::InvalidInstructionData
         })?;

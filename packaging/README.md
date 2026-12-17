@@ -53,9 +53,11 @@ cargo build --release --locked -p redsuite
 cargo xtask package runner target/release/redsuite target/assets
 ```
 
-For a new runtime, `cargo xtask package runtime target/assets` assembles Agave and
-Yellowstone. macOS builds the pinned Yellowstone source; Linux uses the upstream
-plugin. `REDSUITE_BUILD_CACHE` controls downloads and Yellowstone build outputs.
+For a new runtime, `cargo xtask package runtime target/assets` assembles Agave,
+Yellowstone, and the standalone SBF tools. Linux uses the upstream Agave and
+Yellowstone binaries. macOS builds both from their pinned sources; install LLVM
+and protobuf and set `LIBCLANG_PATH` to LLVM's library directory.
+`REDSUITE_BUILD_CACHE` controls downloads and build outputs.
 
 To package fixtures, build from a clean checkout:
 

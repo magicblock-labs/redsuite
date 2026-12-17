@@ -37,6 +37,16 @@ fn output(c: &mut Command) -> Result<String> {
 fn revision(source: &Path) -> Result<String> {
     output(Command::new("git").arg("-C").arg(source).args(["rev-parse", "HEAD"]))
 }
+fn clone_release(repo: &str, tag: &str, rev: &str, source: &Path) -> Result<()> {
+    run(Command::new("git")
+        .args(["clone", "--depth", "1", "--branch", tag, repo])
+        .arg(source))?;
+    ensure!(
+        revision(source)? == rev,
+        "{repo} release {tag} does not match pinned revision {rev}"
+    );
+    Ok(())
+}
 fn sha(path: &Path) -> Result<String> {
     let mut f = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
     let mut h = Sha256::new();
@@ -127,17 +137,55 @@ fn assemble_runtime(config: &runtime::Config, out: &Path) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path().join(config.runtime_name()?);
     fs::create_dir(&dir)?;
-    let url = format!(
-        "https://github.com/anza-xyz/agave/releases/download/v{}/solana-release-{target}.tar.bz2",
-        config.pins.agave.version
-    );
-    let agave = cache.join(format!(
-        "agave-{}-{target}.tar.bz2",
-        config.pins.agave.revision
-    ));
-    download(&url, &agave)?;
-    extract(&agave, &dir)?;
-    fs::rename(dir.join("solana-release"), dir.join("agave"))?;
+    let agave = &config.pins.agave;
+    let agave_repo = "https://github.com/anza-xyz/agave";
+    let agave_tag = format!("v{}", agave.version);
+    let bin = dir.join("agave/bin");
+    let agave_url = if cfg!(target_os = "macos") {
+        let source = temp.path().join("agave-build");
+        clone_release(agave_repo, &agave_tag, &agave.revision, &source)?;
+        let build = cache.join(format!("agave-{}", agave.revision));
+        let binaries = ["solana-test-validator", "solana", "solana-keygen"];
+        run(Command::new("cargo")
+            .args(["build", "--release", "--locked", "--target", target])
+            .args(["-p", "agave-validator", "-p", "solana-cli", "-p", "solana-keygen"])
+            .args(binaries.into_iter().flat_map(|name| ["--bin", name]))
+            .current_dir(&source)
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .env("RUSTFLAGS", "")
+            .env("CARGO_TARGET_DIR", &build))?;
+        for name in binaries {
+            copy(
+                &build.join(target).join("release").join(name),
+                &bin.join(name),
+            )?;
+        }
+        format!("{agave_repo}/tree/{}", agave.revision)
+    } else {
+        let url =
+            format!("{agave_repo}/releases/download/{agave_tag}/solana-release-{target}.tar.bz2");
+        let tarball = cache.join(format!("agave-{}-{target}.tar.bz2", agave.revision));
+        download(&url, &tarball)?;
+        extract(&tarball, &dir)?;
+        fs::rename(dir.join("solana-release"), dir.join("agave"))?;
+        url
+    };
+
+    let sbf = cache.join(format!("cargo-build-sbf-{}-{target}", agave.sbf_version));
+    // The standalone installer rejects an older bundled SBF binary ahead of ~/.cargo/bin.
+    let cargo_bin = env::home_dir().context("locating the Cargo bin directory")?.join(".cargo/bin");
+    let path = env::var_os("PATH").unwrap_or_default();
+    let path = env::join_paths(std::iter::once(cargo_bin).chain(env::split_paths(&path)))?;
+    run(Command::new("cargo")
+        .args(["install", "cargo-build-sbf", "--locked", "--version"])
+        .arg(format!("={}", agave.sbf_version))
+        .arg("--root")
+        .arg(&sbf)
+        .env("PATH", path))?;
+    for name in ["cargo-build-sbf", "cargo-test-sbf"] {
+        copy(&sbf.join("bin").join(name), &bin.join(name))?;
+    }
+
     let rev = &config.pins.yellowstone.revision;
     let srcurl = format!("https://github.com/rpcpool/yellowstone-grpc/archive/{rev}.tar.gz");
     let src = cache.join(format!("{rev}.tar.gz"));
@@ -148,15 +196,12 @@ fn assemble_runtime(config: &runtime::Config, out: &Path) -> Result<()> {
         // Upstream's build script uses git describe; an archive can otherwise
         // inherit this checkout's Git identity or fail outside a repository.
         let build_source = temp.path().join("yellowstone-build");
-        run(Command::new("git")
-            .args(["clone", "--depth", "1", "--branch"])
-            .arg(config.pins.yellowstone_tag())
-            .arg("https://github.com/rpcpool/yellowstone-grpc.git")
-            .arg(&build_source))?;
-        ensure!(
-            revision(&build_source)? == *rev,
-            "Yellowstone release tag no longer matches the pinned revision"
-        );
+        clone_release(
+            "https://github.com/rpcpool/yellowstone-grpc.git",
+            &config.pins.yellowstone_tag(),
+            rev,
+            &build_source,
+        )?;
         let build = cache.join(format!("yellowstone-{rev}"));
         run(Command::new("cargo")
             .args([
@@ -206,7 +251,7 @@ fn assemble_runtime(config: &runtime::Config, out: &Path) -> Result<()> {
         platform: target.into(),
         inputs: BTreeMap::from([
             ("components".into(), toml::to_string(&config.pins)?),
-            ("agave_url".into(), url),
+            ("agave_url".into(), agave_url),
             ("yellowstone_source".into(), srcurl),
         ]),
         ..Default::default()
