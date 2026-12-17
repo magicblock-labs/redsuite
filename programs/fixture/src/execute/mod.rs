@@ -535,10 +535,10 @@ fn return_delegated_account(
     let [cell, delegation_state, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    let Some((&state_bump, source_offset)) = data.split_first() else {
+    let Some((&state_bump, source_range)) = data.split_first() else {
         return Err(ProgramError::InvalidInstructionData);
     };
-    if !matches!(source_offset.len(), 0 | 4) {
+    if !matches!(source_range.len(), 0 | 8) {
         return Err(ProgramError::InvalidInstructionData);
     }
     if cell.owner != program_id
@@ -550,22 +550,28 @@ fn return_delegated_account(
         return Err(ProgramError::InvalidAccountData);
     }
 
-    let source = if source_offset.is_empty() {
+    let source = if source_range.is_empty() {
         delegation_state
     } else {
         accounts.get(2).ok_or(ProgramError::NotEnoughAccountKeys)?
     };
-    let source_offset = if source_offset.is_empty() {
-        0
+    let (source_offset, source_len) = if source_range.is_empty() {
+        (0, source.data_len())
     } else {
-        u32::from_le_bytes(source_offset.try_into().unwrap()) as usize
+        let (offset, len) = source_range.split_at(4);
+        (
+            u32::from_le_bytes(offset.try_into().unwrap()) as usize,
+            u32::from_le_bytes(len.try_into().unwrap()) as usize,
+        )
     };
+    let source_end =
+        source_offset.checked_add(source_len).ok_or(ProgramError::InvalidAccountData)?;
     let source = source.try_borrow_data()?;
-    let bytes = source.get(source_offset..).ok_or(ProgramError::InvalidAccountData)?;
+    let bytes = source.get(source_offset..source_end).ok_or(ProgramError::InvalidAccountData)?;
     if cell.data_len() != bytes.len() {
         return Err(ProgramError::InvalidAccountData);
     }
-    cell.try_borrow_mut_data()?.copy_from_slice(&bytes);
+    cell.try_borrow_mut_data()?.copy_from_slice(bytes);
 
     let state = CellHeader::try_decode(&cell.try_borrow_data()?)
         .map_err(|_| ProgramError::InvalidAccountData)?;
