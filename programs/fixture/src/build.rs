@@ -157,21 +157,6 @@ impl Program {
     pub fn fold_hashes(self, value: u64, rounds: u32, cells: &[Pubkey]) -> SolanaInstruction {
         self.batch().set(cells, value).fold_hashes(cells, value, rounds).build()
     }
-    pub fn copy(
-        self,
-        value: u64,
-        sources: &[Pubkey],
-        destinations: &[Pubkey],
-    ) -> SolanaInstruction {
-        self.batch().set(destinations, value).copy(sources, destinations).build()
-    }
-    pub fn copy_three(self, pool: &[Pubkey], value: u64) -> (SolanaInstruction, [Pubkey; 2]) {
-        let len = pool.len() as u64;
-        let first = value.wrapping_sub(1).wrapping_mul(3) % len;
-        let source = pool[first as usize];
-        let destinations = [pool[((first + 1) % len) as usize], pool[((first + 2) % len) as usize]];
-        (self.copy(value, &[source], &destinations), destinations)
-    }
     pub fn sum_sizes(self, value: u64, output: Pubkey, inputs: &[Pubkey]) -> SolanaInstruction {
         self.batch().set(&[output], value).sum_sizes(output, inputs).build()
     }
@@ -305,12 +290,6 @@ impl Batch {
     pub fn fold_hashes(mut self, cells: &[Pubkey], salt: u64, rounds: u32) -> Self {
         let cells = self.cells(cells, true);
         self.operations.push(Operation::FoldHashes { cells, salt, rounds });
-        self
-    }
-    pub fn copy(mut self, sources: &[Pubkey], destinations: &[Pubkey]) -> Self {
-        let sources = self.cells(sources, false);
-        let destinations = self.cells(destinations, true);
-        self.operations.push(Operation::Copy { sources, destinations });
         self
     }
     pub fn sum_sizes(mut self, output: Pubkey, inputs: &[Pubkey]) -> Self {

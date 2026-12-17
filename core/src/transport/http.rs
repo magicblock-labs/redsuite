@@ -82,25 +82,6 @@ impl RpcClient {
         Ok(self.client.get(url).send().await?.status())
     }
 
-    pub async fn post<T: DeserializeOwned>(
-        &self,
-        method: RpcRequest,
-        body: impl Into<Body>,
-    ) -> Result<T> {
-        Ok(self.post_headed(method, body).await?.1)
-    }
-
-    async fn post_headed<T: DeserializeOwned>(
-        &self,
-        method: RpcRequest,
-        body: impl Into<Body>,
-    ) -> Result<(HeaderMap, T)> {
-        let (headers, text) = post_headed(&self.client, &self.url, body)
-            .await
-            .with_context(|| method.to_string())?;
-        Ok((headers, json::from_str(&text)?))
-    }
-
     pub async fn try_call<T: DeserializeOwned>(
         &self,
         method: RpcRequest,
@@ -129,8 +110,10 @@ impl RpcClient {
         params: &impl Serialize,
     ) -> Result<(HeaderMap, result::Result<T, RpcError>)> {
         let body = rpc::encode_request(1, method, params)?;
-        let (headers, output) = self.post_headed(method, body).await?;
-        let result = match output {
+        let (headers, text) = post_headed(&self.client, &self.url, body)
+            .await
+            .with_context(|| method.to_string())?;
+        let result = match json::from_str(&text)? {
             Output::Success(reply) => Ok(serde_json::from_value(reply.result)?),
             Output::Failure(reply) => Err(RpcError { error: reply.error, method }),
         };

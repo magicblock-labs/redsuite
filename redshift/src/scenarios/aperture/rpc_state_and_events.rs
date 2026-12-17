@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
     rc::Rc,
-    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -21,13 +20,11 @@ use redsuite_core::{
         request::RpcRequest,
         response::{
             Response, RpcBlockhash, RpcConfirmedTransactionStatusWithSignature, RpcKeyedAccount,
-            RpcLogsResponse, SlotInfo,
+            RpcLogsResponse, RpcSignatureResult, SlotInfo,
         },
     },
     system,
-    transport::{
-        clock::SendClock, events::EventSubscriptions, ws::SignatureConfirmations, wsraw::RawWs,
-    },
+    transport::{events::EventSubscriptions, wsraw::RawWs, NETWORK_TIMEOUT},
     wait, BaseCtx, ChainCtx, ErCtx, Result, Scenario, TxSender,
 };
 use serde::Deserialize;
@@ -188,26 +185,36 @@ impl WalletStream<'_> {
     /// signature is already confirmed.
     #[instrument(skip_all, err)]
     async fn check_signatures(&self) -> Result<()> {
-        let confirmations =
-            SignatureConfirmations::connect(self.er.ws_url(), Arc::new(SendClock::new(1, 2)))
-                .await?;
+        let mut ws = RawWs::connect(self.er.ws_url()).await?;
         let immediate_tx = self
             .sender
             .prepare(&[system::transfer(&self.account1_pubkey, &self.account2, 7_777)])
             .await?;
-        confirmations.subscribe(1, &immediate_tx.signatures[0]).await?;
+        let immediate = ws.signature_subscribe(&immediate_tx.signatures[0]).await?;
         self.sender.submit_prepared(&immediate_tx).await?;
-        confirmations.await_id(1).await.context("signature notification never fired")?;
+        Self::await_signature(&mut ws, immediate).await?;
         // `transfer` already confirms, so the second subscription is registered after execution.
         let (delayed_signature, _) = self.transfer(8_888).await?;
-        confirmations.subscribe(2, &delayed_signature).await?;
-        confirmations.await_id(2).await.context(
-            "delayed signature subscription never fired for an already-confirmed signature",
-        )?;
-        let outcome = confirmations.finalize();
-        ensure!(outcome.confirmed == 2);
-        ensure!(outcome.failed == 0);
-        Ok(())
+        let delayed = ws.signature_subscribe(&delayed_signature).await?;
+        Self::await_signature(&mut ws, delayed)
+            .await
+            .context("delayed subscription for an already-confirmed signature")
+    }
+
+    async fn await_signature(ws: &mut RawWs, subscription: u64) -> Result<()> {
+        tokio::time::timeout(NETWORK_TIMEOUT, async {
+            loop {
+                let (method, id, payload) = ws.recv_notification().await?;
+                ensure!(method == "signatureNotification" && id == subscription);
+                let event: Response<RpcSignatureResult> = json::from_value(&payload)?;
+                if let RpcSignatureResult::ProcessedSignature(result) = event.value {
+                    ensure!(result.err.is_none(), "signature failed: {:?}", result.err);
+                    return Ok(());
+                }
+            }
+        })
+        .await
+        .context("signature notification never fired")?
     }
 
     /// Drains queued events before requiring silence

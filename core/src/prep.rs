@@ -1,7 +1,6 @@
 use std::future::Future;
 
 use anyhow::{ensure, Context};
-use futures_util::future::join_all;
 use keypair::Keypair;
 use pubkey::Pubkey;
 use signer::Signer;
@@ -37,7 +36,6 @@ pub fn payer_from_bytes(bytes: &[u8]) -> Keypair {
     Keypair::try_from(bytes).expect("payer bytes round-trip")
 }
 
-// Each worker owns its client/cache and the same round-robin payer partition.
 impl BaseCtx {
     pub async fn funded_payer(&self, lamports: u64) -> Result<Keypair> {
         let payer = Keypair::new();
@@ -106,30 +104,6 @@ impl ErCtx {
             .await?;
         }
         Ok(())
-    }
-
-    pub async fn touch(&self, accounts: &[Pubkey]) {
-        for window in accounts.chunks(16) {
-            join_all(window.iter().map(|account| self.account(account))).await;
-        }
-    }
-
-    pub async fn prewarm(&self, accounts: &[Pubkey], space: usize) -> Result<()> {
-        self.touch(accounts).await;
-        self.await_clones(accounts, space).await
-    }
-
-    pub async fn await_cloned_payers(&self, payers: &[Pubkey]) -> Result<()> {
-        bounded(payers.len(), "cloned payer", |index| async move {
-            self.await_account(&payers[index], |account| {
-                ensure!(account.lamports > 0);
-                Ok(())
-            })
-            .await
-            .map(|_| ())
-        })
-        .await
-        .map(|_| ())
     }
 
     pub async fn await_program_clone(&self, program: &Pubkey) -> Result<()> {

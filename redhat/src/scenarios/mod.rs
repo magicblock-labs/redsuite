@@ -16,11 +16,7 @@ use redsuite_core::{
 use std::time::Duration;
 
 static PREPARATION: ErGroup = ErGroup {
-    settings: |p| {
-        for stream in &mut p.chainsync.grpc {
-            stream.duplication_delay = Duration::from_secs(3600);
-        }
-    },
+    settings: topology::defer_grpc_account_watches,
     proxy: true,
     ..ErGroup::new("hostile-preparation")
 };

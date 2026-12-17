@@ -8,7 +8,7 @@ use redsuite_core::{
     BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
 
-use super::{account_fetch, await_local_value};
+use super::{account_fetch, await_mirror_value};
 use crate::{ACCOUNT_OWNERS, ACCOUNT_SPACE, PAYER_LAMPORTS};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -36,7 +36,7 @@ impl Scenario for StaleFetchOrdering {
         let keys = &[key];
         cells.write(OLD, keys).await?;
         ensure!(
-            er.local_accounts(&ACCOUNT_OWNERS, keys).await?[0].is_none(),
+            er.local_account(&ACCOUNT_OWNERS, &key).await?.is_none(),
             "mirror is not cold"
         );
 
@@ -63,7 +63,7 @@ impl Scenario for StaleFetchOrdering {
             matches!(value, Some(OLD | NEW)),
             "unexpected cold mirror: {value:?}"
         );
-        await_local_value(er, "queued update survives the stale snapshot", keys, NEW).await?;
+        await_mirror_value(er, "queued update survives the stale snapshot", keys, NEW).await?;
         ensure!(
             requests.hits() == 1,
             "cold mirror retried its fetch; HTTP may have supplied the newer value"

@@ -4,9 +4,8 @@ use anyhow::ensure;
 use redsuite_core::{programs::REDLINE, wait, ChainCtx, Result};
 
 use super::{
-    await_fetched_value, await_local_value, await_released, cache_evictions, check_value,
-    delegate_cells, finish_undelegation, hold_undelegation, CacheLifecycle, BASE_REFRESH,
-    BASE_REWRITE, ER_WRITE,
+    await_mirror_value, cache_evictions, check_value, delegate_cells, finish_undelegation,
+    hold_undelegation, CacheLifecycle, BASE_REFRESH, BASE_REWRITE, ER_WRITE,
 };
 use crate::{ACCOUNT_OWNERS, ACCOUNT_SPACE, PAYER_LAMPORTS};
 
@@ -16,7 +15,7 @@ const PENDING_COUNT: usize = 2;
 
 impl CacheLifecycle {
     /// Tests gRPC discovery of base rewrites and completed undelegation without cache eviction.
-    /// HTTP fetch responses and WebSocket notifications are withheld to expose that path alone.
+    /// HTTP fetches and WebSocket notifications are blocked to expose that path alone.
     pub(super) async fn transport_baseline(&self) -> Result<()> {
         let er = &self.er;
         let evictions_before = cache_evictions(er).await?;
@@ -37,7 +36,7 @@ impl CacheLifecycle {
 
         let settlement = hold_undelegation(er, &self.faults, &funder, pending, TIMEOUT).await?;
         wait::retry(
-            "gRPC mirror coverage before WebSocket loss",
+            "gRPC coverage before suppressing WebSocket updates",
             TIMEOUT,
             async || {
                 let metrics = er.scrape_metrics().await?;
@@ -59,23 +58,14 @@ impl CacheLifecycle {
         cells.write(BASE_REWRITE, pending).await?;
         cells.write(BASE_REFRESH, cloned).await?;
 
-        await_local_value(
+        await_mirror_value(
             er,
             "gRPC refreshes the cloned account",
             cloned,
             BASE_REFRESH,
         )
         .await?;
-        await_released(er, pending).await?;
-
-        self.faults.reset().await?;
-        await_fetched_value(
-            er,
-            "released accounts reacquire base state",
-            pending,
-            BASE_REWRITE,
-        )
-        .await?;
+        self.reacquire_released(pending, TIMEOUT).await?;
 
         ensure!(
             cache_evictions(er).await? == evictions_before,

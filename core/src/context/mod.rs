@@ -192,6 +192,12 @@ impl ErCtx {
         self
     }
 
+    /// Read one resident account without triggering acquisition.
+    pub async fn local_account(&self, owners: &[Pubkey], key: &Pubkey) -> Result<Option<Account>> {
+        let mut accounts = self.scan_local_accounts(owners, |address| address == key).await?;
+        Ok(accounts.remove(key))
+    }
+
     /// Read only resident accounts; unlike account reads, this never triggers cloning.
     pub async fn local_accounts(
         &self,
@@ -282,12 +288,6 @@ impl ErCtx {
         self.owner()
             .and_then(|owner| owner.try_lock().ok().map(|er| er.pid()))
             .unwrap_or(self.pid)
-    }
-
-    /// Attached validators have no local process identity.
-    pub fn local_pid(&self) -> Option<u32> {
-        let pid = self.pid();
-        (pid != 0).then_some(pid)
     }
 
     pub async fn storage_dir(&self) -> Result<PathBuf> {

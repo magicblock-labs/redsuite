@@ -562,6 +562,13 @@ impl VerifierPlan {
 
 const GRPC_API_KEY: &str = "redsuite";
 
+/// Defers duplicate gRPC account watches while keeping the lifecycle streams active.
+pub fn defer_grpc_account_watches(params: &mut LeaderParams) {
+    for stream in &mut params.chainsync.grpc {
+        stream.duplication_delay = Duration::from_secs(3600);
+    }
+}
+
 pub struct ErOptions<'a> {
     pub label: String,
     pub followers: usize,

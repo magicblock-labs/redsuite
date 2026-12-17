@@ -12,8 +12,6 @@ use crate::{
     ChainCtx, Result,
 };
 
-pub mod causal;
-
 pub struct Accounts {
     pub program_id: Pubkey,
     pub space: u32,
@@ -67,15 +65,6 @@ impl Accounts {
     ) -> Result<Pubkey> {
         let seed = usize::from(seed);
         Ok(self.prepare(base, payer, seed..seed + 1, delegated).await?[0])
-    }
-
-    pub async fn init_delegated(
-        &self,
-        base: &impl ChainCtx,
-        payer: &Keypair,
-        count: u8,
-    ) -> Result<Vec<Pubkey>> {
-        self.prepare(base, payer, 0..count as usize, true).await
     }
 
     pub async fn init_batched(

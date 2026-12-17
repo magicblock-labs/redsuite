@@ -1,18 +1,16 @@
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
-    collections::HashMap,
-    ops::ControlFlow,
+    collections::{HashMap, VecDeque},
     rc::Rc,
     result,
 };
 
 use anyhow::{anyhow, ensure, Context};
 use futures_util::{stream::SplitSink, StreamExt};
-use json::LazyValue;
+use json::{LazyValue, Value};
 use pubkey::Pubkey;
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Serialize};
 use signature::Signature;
-use solana_account_decoder_client_types::UiAccount;
 use solana_commitment_config::CommitmentConfig;
 use solana_rpc_client_types::{
     config::{
@@ -20,7 +18,6 @@ use solana_rpc_client_types::{
         RpcTransactionLogsConfig, RpcTransactionLogsFilter,
     },
     request::RpcRequest,
-    response::{ProcessedSignatureResult, Response, RpcSignatureResult},
 };
 use tokio::{
     sync::{Mutex, Notify},
@@ -67,35 +64,64 @@ impl Topic {
     }
 }
 
-pub(super) trait SubscriptionState {
-    type Key: Copy;
-
-    fn on_subscribed(&mut self, _count: usize) {}
-
-    fn on_malformed(&mut self) {}
-
-    fn on_close(&mut self, _reason: &CloseReason) {}
+#[derive(Default)]
+pub(super) struct EventBuffer {
+    last_key: u64,
+    pub(super) by_key: HashMap<u64, VecDeque<Value>>,
+    pub(super) malformed: usize,
 }
 
-enum Request<K> {
-    Subscribe(K),
+impl EventBuffer {
+    pub(super) fn pop<T: DeserializeOwned>(&mut self, key: u64) -> Result<Option<T>> {
+        ensure!(
+            self.malformed == 0,
+            "malformed subscription payloads: {}",
+            self.malformed
+        );
+        self.by_key
+            .get_mut(&key)
+            .and_then(VecDeque::pop_front)
+            .map(|value| json::from_value(&value).map_err(Into::into))
+            .transpose()
+    }
+
+    pub(super) fn register(&mut self) -> u64 {
+        self.last_key += 1;
+        self.by_key.insert(self.last_key, VecDeque::new());
+        self.last_key
+    }
+
+    fn observe(&mut self, key: u64, payload: &LazyValue<'_>) {
+        match json::from_str(payload.as_raw_str()) {
+            Ok(event) => {
+                if let Some(events) = self.by_key.get_mut(&key) {
+                    events.push_back(event);
+                }
+            }
+            Err(_) => self.malformed += 1,
+        }
+    }
+}
+
+enum Request {
+    Subscribe(u64),
     Unsubscribe,
 }
 
-pub(super) struct Router<S: SubscriptionState> {
-    pub(super) state: S,
-    requests: HashMap<u64, Request<S::Key>>,
-    subscriptions: HashMap<u64, S::Key>,
+struct Router {
+    state: EventBuffer,
+    requests: HashMap<u64, Request>,
+    subscriptions: HashMap<u64, u64>,
     subscribed: usize,
     last_reply: Option<u64>,
     error: Option<String>,
     changed: Rc<Notify>,
 }
 
-impl<S: SubscriptionState> Router<S> {
-    pub(super) fn new(state: S) -> Self {
+impl Router {
+    fn new() -> Self {
         Self {
-            state,
+            state: EventBuffer::default(),
             requests: HashMap::new(),
             subscriptions: HashMap::new(),
             subscribed: 0,
@@ -105,15 +131,7 @@ impl<S: SubscriptionState> Router<S> {
         }
     }
 
-    pub(super) fn register(&mut self, request: u64, key: S::Key) {
-        self.requests.insert(request, Request::Subscribe(key));
-    }
-
-    pub(super) fn dispatch(
-        &mut self,
-        frame: Frame<'_>,
-        on_notification: &mut impl FnMut(&mut S, S::Key, &LazyValue<'_>) -> ControlFlow<()>,
-    ) -> result::Result<(), CloseReason> {
+    fn dispatch(&mut self, frame: Frame<'_>) -> result::Result<(), CloseReason> {
         match frame {
             Frame::Reply { id, result } => {
                 self.last_reply = Some(id);
@@ -122,7 +140,6 @@ impl<S: SubscriptionState> Router<S> {
                         let subscription = json::from_str(result.as_raw_str())?;
                         self.subscriptions.insert(subscription, key);
                         self.subscribed += 1;
-                        self.state.on_subscribed(self.subscribed);
                     }
                     // Completed routes may be retired before asynchronous cleanup.
                     (Some(Request::Unsubscribe), Err(error))
@@ -136,19 +153,16 @@ impl<S: SubscriptionState> Router<S> {
                 let Some(&key) = self.subscriptions.get(&params.subscription) else {
                     return Ok(());
                 };
-                if on_notification(&mut self.state, key, &params.result).is_break() {
-                    self.subscriptions.remove(&params.subscription);
-                }
+                self.state.observe(key, &params.result);
             }
-            Frame::Malformed => self.state.on_malformed(),
+            Frame::Malformed => self.state.malformed += 1,
         }
         self.changed.notify_waiters();
         Ok(())
     }
 
-    pub(super) fn close(&mut self, reason: &CloseReason) {
+    fn close(&mut self, reason: &CloseReason) {
         self.error = Some(reason.to_string());
-        self.state.on_close(reason);
         self.changed.notify_waiters();
     }
 
@@ -160,29 +174,24 @@ impl<S: SubscriptionState> Router<S> {
     }
 }
 
-pub(super) struct Connection<S: SubscriptionState> {
+pub(super) struct Connection {
     url: Url,
     sink: Mutex<SplitSink<Socket, Message>>,
     next_id: Cell<u64>,
     last_sent: Cell<u64>,
-    router: Rc<RefCell<Router<S>>>,
+    router: Rc<RefCell<Router>>,
     reader: JoinHandle<()>,
 }
 
-impl<S: SubscriptionState + 'static> Connection<S> {
-    /// Return `Break(())` from the callback to remove a completed one-shot subscription.
-    pub(super) async fn connect(
-        url: &Url,
-        state: S,
-        mut on_notification: impl FnMut(&mut S, S::Key, &LazyValue<'_>) -> ControlFlow<()> + 'static,
-    ) -> Result<Self> {
+impl Connection {
+    pub(super) async fn connect(url: &Url) -> Result<Self> {
         let (sink, mut stream) = socket::connect(url).await?.split();
-        let router = Rc::new(RefCell::new(Router::new(state)));
+        let router = Rc::new(RefCell::new(Router::new()));
         let reader_state = router.clone();
         let endpoint = url.clone();
         let reader = task::spawn_local(async move {
             let reason = socket::drive(&mut stream, |frame| {
-                reader_state.borrow_mut().dispatch(frame, &mut on_notification)
+                reader_state.borrow_mut().dispatch(frame)
             })
             .await;
             let mut router = reader_state.borrow_mut();
@@ -205,11 +214,11 @@ impl<S: SubscriptionState + 'static> Connection<S> {
         &self,
         topic: Topic,
         params: &impl Serialize,
-        key: S::Key,
+        key: u64,
     ) -> Result<()> {
         let id = self.next_id.replace(self.next_id.get() + 1);
         // Register before sending: the reader may see an acknowledgment as soon as send yields.
-        self.router.borrow_mut().register(id, key);
+        self.router.borrow_mut().requests.insert(id, Request::Subscribe(key));
         let mut sink = self.sink.lock().await;
         socket::send(&mut *sink, id, topic.subscribe(), params).await?;
         self.last_sent.set(id);
@@ -220,20 +229,17 @@ impl<S: SubscriptionState + 'static> Connection<S> {
         &self,
         topic: Topic,
         params: &impl Serialize,
-        key: S::Key,
-    ) -> Result<()>
-    where
-        S::Key: PartialEq,
-    {
+        key: u64,
+    ) -> Result<()> {
         self.subscribe(topic, params, key).await?;
         self.await_ack(key).await
     }
 
-    pub(super) fn state(&self) -> Ref<'_, S> {
+    pub(super) fn state(&self) -> Ref<'_, EventBuffer> {
         Ref::map(self.router.borrow(), |router| &router.state)
     }
 
-    pub(super) fn state_mut(&self) -> RefMut<'_, S> {
+    pub(super) fn state_mut(&self) -> RefMut<'_, EventBuffer> {
         RefMut::map(self.router.borrow_mut(), |router| &mut router.state)
     }
 
@@ -250,18 +256,10 @@ impl<S: SubscriptionState + 'static> Connection<S> {
         .await
     }
 
-    pub(super) async fn wait_for(
-        &self,
-        what: &str,
-        mut done: impl FnMut(&S) -> bool,
-    ) -> Result<()> {
-        self.wait_value(what, |state| Ok(done(state).then_some(()))).await
-    }
-
     pub(super) async fn wait_value<T>(
         &self,
         what: &str,
-        mut observe: impl FnMut(&S) -> Result<Option<T>>,
+        mut observe: impl FnMut(&EventBuffer) -> Result<Option<T>>,
     ) -> Result<T> {
         self.wait(what, || observe(&self.router.borrow().state)).await
     }
@@ -290,11 +288,7 @@ impl<S: SubscriptionState + 'static> Connection<S> {
         )
     }
 
-    async fn await_ack(&self, key: S::Key) -> Result<()>
-    where
-        S::Key: PartialEq,
-    {
-        // A one-shot route can complete before the task awaiting its acknowledgment resumes.
+    async fn await_ack(&self, key: u64) -> Result<()> {
         self.wait("subscription acknowledgment", || {
             Ok((!self
                 .router
@@ -307,10 +301,7 @@ impl<S: SubscriptionState + 'static> Connection<S> {
         .await
     }
 
-    pub(super) async fn unsubscribe(&self, key: S::Key, topic: Topic) -> Result<()>
-    where
-        S::Key: PartialEq,
-    {
+    pub(super) async fn unsubscribe(&self, key: u64, topic: Topic) -> Result<()> {
         if let Err(error) = self.await_ack(key).await {
             self.router.borrow_mut().requests.retain(
                 |_, request| !matches!(request, Request::Subscribe(active) if *active == key),
@@ -341,23 +332,10 @@ impl<S: SubscriptionState + 'static> Connection<S> {
     }
 }
 
-impl<S: SubscriptionState> Drop for Connection<S> {
+impl Drop for Connection {
     fn drop(&mut self) {
         self.reader.abort();
     }
-}
-
-pub(super) fn processed_signature(payload: &LazyValue<'_>) -> Option<ProcessedSignatureResult> {
-    let response: Response<RpcSignatureResult> = json::from_str(payload.as_raw_str()).ok()?;
-    match response.value {
-        RpcSignatureResult::ProcessedSignature(result) => Some(result),
-        RpcSignatureResult::ReceivedSignature(_) => None,
-    }
-}
-
-pub(super) fn account_data(payload: &LazyValue<'_>) -> Option<Vec<u8>> {
-    let payload: Response<UiAccount> = json::from_str(payload.as_raw_str()).ok()?;
-    payload.value.data.decode()
 }
 
 pub(super) fn account_params(account: &Pubkey) -> (String, RpcAccountInfoConfig) {

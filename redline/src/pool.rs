@@ -386,8 +386,9 @@ impl Pool {
                     keys.len()
                 ));
             }
-            for ((id, key), pair) in chunk.into_iter().zip(images.chunks_exact(2)) {
-                let state = inspect_cell(id, &pair[0], &pair[1], role, session.binding.er);
+            let (pairs, _) = images.as_chunks::<2>();
+            for ((id, key), [account, record]) in chunk.into_iter().zip(pairs) {
+                let state = inspect_cell(id, account, record, role, session.binding.er);
                 cells.push(Cell { id, key, state });
             }
         }

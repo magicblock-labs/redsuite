@@ -15,7 +15,6 @@ pub use state::{CellHeader, CellId, HashState, UndelegationOutcome};
 pub mod layout {
     use crate::{CellHeader, HashState};
     pub const DATA_OFFSET: usize = CellHeader::SIZE;
-    pub const ID_OFFSET: usize = CellHeader::VALUE_OFFSET;
     pub const ID_SIZE: usize = size_of::<u64>();
     pub const HASH_OFFSET: usize = DATA_OFFSET;
     pub const HASH_SIZE: usize = HashState::SIZE;

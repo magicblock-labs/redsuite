@@ -67,10 +67,8 @@ impl ReplicationSettlementRecovery {
         er.await_delegated(&cell, "replicated settlement cell").await?;
         er.await_delegated(&payer.pubkey(), "replicated settlement payer").await?;
         let before = er
-            .local_accounts(&[REDSHIFT.id()], &[cell])
+            .local_account(&[REDSHIFT.id()], &cell)
             .await?
-            .pop()
-            .flatten()
             .context("replicated cell missing")?;
         let mut expected = before.clone();
         let mut header = CellHeader::try_decode(&expected.data)?;
@@ -119,9 +117,7 @@ impl ReplicationSettlementRecovery {
                     TransactionError::InstructionError(0, InstructionError::Custom(0x247)).into()
                 )
         );
-        ensure!(
-            er.local_accounts(&[REDSHIFT.id()], &[cell]).await? == vec![Some(expected.clone())]
-        );
+        ensure!(er.local_account(&[REDSHIFT.id()], &cell).await?.as_ref() == Some(&expected));
         let settled = er
             .submit_and_confirm(
                 &payer,
@@ -159,9 +155,7 @@ impl ReplicationSettlementRecovery {
         ensure!(restart.exit_code == Some(0) && !restart.needed_sigkill);
         self.topology.wait_verifiers_connected(CONNECT_TIMEOUT).await?;
         fence(&self.topology).await?;
-        ensure!(
-            er.local_accounts(&[REDSHIFT.id()], &[cell]).await? == vec![Some(expected.clone())]
-        );
+        ensure!(er.local_account(&[REDSHIFT.id()], &cell).await?.as_ref() == Some(&expected));
         ensure!(self.base.account(&cell).await? == Some(base_image));
         for (signature, record) in signatures.iter().zip(records) {
             ensure!(serde_json::to_value(er.api().await_transaction(signature).await?)? == record);

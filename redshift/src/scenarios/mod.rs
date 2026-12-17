@@ -10,7 +10,9 @@ pub mod storage;
 use chainlink::projected_token_lifecycle::Mode as TokenMode;
 use redsuite_core::{
     catalog::{BasePreparation, ErGroup, Fixture, ScenarioEntry, DEFAULT},
-    scenario, ChainCtx, PrivateErScenario, Scenario,
+    scenario,
+    topology::defer_grpc_account_watches,
+    ChainCtx, PrivateErScenario, Scenario,
 };
 use signer::Signer;
 use std::time::Duration;
@@ -30,7 +32,7 @@ static CHAINLINK_FAULTS: ErGroup = ErGroup {
 };
 static CACHE: ErGroup = ErGroup {
     settings: |p| {
-        p.engine.accountsdb.lru_capacity = 256;
+        p.engine.accountsdb.lru_capacity = chainlink::cache_lifecycle::CACHE_CAPACITY;
         p.chainsync.grpc.push(p.chainsync.grpc[0].clone());
     },
     proxy: true,
@@ -41,8 +43,7 @@ static STALE_FETCH: ErGroup = websocket_only("stale-fetch");
 
 const fn websocket_only(label: &'static str) -> ErGroup {
     ErGroup {
-        // Keep the lifecycle stream, but don't duplicate WebSocket account watches during these runs.
-        settings: |params| params.chainsync.grpc[0].duplication_delay = Duration::from_secs(3600),
+        settings: defer_grpc_account_watches,
         proxy: true,
         ..ErGroup::new(label)
     }

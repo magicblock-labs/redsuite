@@ -13,7 +13,7 @@ use pubkey::Pubkey;
 use redsuite_core::{
     api::transaction_meta,
     programs::{CellHeader, REDLINE},
-    redline::{causal, Accounts},
+    redline::Accounts,
     topology::RestartOutcome,
     wait, Api, BaseCtx, ChainCtx, ErCtx, Result, Scenario, TxSender,
 };
@@ -28,6 +28,7 @@ const READY_TIMEOUT: Duration = Duration::from_secs(120);
 const SUPERBLOCK_POLL: Duration = Duration::from_millis(250);
 const LANE_BACKOFF: Duration = Duration::from_millis(100);
 const HASH_ITERS: u32 = 1;
+const HASH_INITIAL: [u8; 32] = [7; 32];
 const SIGKILL: i32 = 9;
 const SUPERBLOCKS: &str = "engine_ledger_active_superblock_id";
 const ACCOUNTSDB_SNAPSHOT_FILE: &str = "accountsdb.tar.zst";
@@ -133,7 +134,7 @@ impl LaneState {
     async fn send(&self, lane: usize, account: Pubkey, sender: &TxSender) -> Result<()> {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
-        let ix = REDLINE.hash(id, causal::HASH_INIT.to_bytes(), HASH_ITERS, &[account]);
+        let ix = REDLINE.hash(id, HASH_INITIAL, HASH_ITERS, &[account]);
         let tx = sender.prepare(&[ix]).await?;
         if !self.admit.get() {
             return Ok(());

@@ -14,6 +14,7 @@ use pubkey::Pubkey;
 use redsuite_core::{
     netfault::{Faults, RuleHandle, Selector},
     programs::{CellHeader, CellId, SettlementMode, REDLINE},
+    topology::local_account_owners,
     wait, BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
 use signer::Signer;
@@ -38,44 +39,52 @@ pub async fn pressure_preserves(
         "protected cache image missing"
     );
     let base_before = base.accounts(protected).await?;
+    let check_protected = async || {
+        ensure!(
+            er.local_images(protected).await? == before,
+            "protected ER images changed"
+        );
+        ensure!(
+            base.accounts(protected).await? == base_before,
+            "protected base images changed"
+        );
+        Ok(())
+    };
     let expected = er.account(&mirror).await?.context("cache mirror missing")?;
-    ensure!(base.account(&mirror).await? == Some(expected.clone()));
-    ensure!(er.local_images(&[mirror]).await? == vec![Some(expected.clone())]);
-    let evictions = cache_evictions(er).await?;
-    churn_cache(er, pool, evictions).await?;
-    tokio::time::timeout(
+    let owners = local_account_owners();
+    ensure!(base.account(&mirror).await?.as_ref() == Some(&expected));
+    ensure!(er.local_account(owners, &mirror).await?.as_ref() == Some(&expected));
+    churn_cache(er, pool).await?;
+    wait::observe(
+        "resident mirror evicted under bounded cache pressure",
         Duration::from_secs(20),
-        er.api().await_query(
-            "resident mirror evicted under bounded cache pressure",
-            async || {
-                let images = er.local_images(&[mirror]).await?;
-                let resident = images.iter().filter(|image| image.is_some()).count();
-                Ok(wait::when(images == vec![None], resident))
-            },
-        ),
+        async || {
+            let resident = er.local_account(owners, &mirror).await?.is_some();
+            Ok(wait::when(!resident, resident))
+        },
     )
-    .await
-    .context("cache mirror eviction not witnessed within 20s")??;
-    ensure!(er.local_images(protected).await? == before);
-    ensure!(base.accounts(protected).await? == base_before);
-    ensure!(er.account(&mirror).await? == Some(expected.clone()));
-    ensure!(er.local_images(&[mirror]).await? == vec![Some(expected.clone())]);
+    .await?;
+    check_protected().await?;
+    ensure!(er.account(&mirror).await?.as_ref() == Some(&expected));
+    ensure!(er.local_account(owners, &mirror).await?.as_ref() == Some(&expected));
     ensure!(base.account(&mirror).await? == Some(expected));
-    ensure!(er.local_images(protected).await? == before);
-    ensure!(base.accounts(protected).await? == base_before);
-    Ok(())
+    check_protected().await
 }
 
 async fn cache_evictions(er: &ErCtx) -> Result<f64> {
     er.scrape_metrics().await?.get(EVICTIONS).context("eviction metric missing")
 }
 
-async fn churn_cache(er: &ErCtx, pool: &[Pubkey], previous: f64) -> Result<()> {
+async fn churn_cache(er: &ErCtx, pool: &[Pubkey]) -> Result<()> {
+    let previous = cache_evictions(er).await?;
     for chunk in pool.chunks(FETCH_BATCH) {
         er.accounts(chunk).await?;
     }
     let current = cache_evictions(er).await?;
-    ensure!(current > previous);
+    ensure!(
+        current > previous,
+        "cache eviction count did not advance from {previous}"
+    );
     Ok(())
 }
 
@@ -89,15 +98,31 @@ pub struct CacheLifecycle {
 }
 
 impl CacheLifecycle {
-    /// Isolate gRPC discovery without disturbing the committor's signature subscriptions.
+    /// Leave gRPC discovery and the committor's signature subscriptions running.
     fn blackout_discovery(&self, keys: &[Pubkey]) {
         for key in keys {
-            self.faults.stall(account_fetch(key).response());
+            // A rejected fetch exercises fallback deletion without waiting out provider retries.
+            self.faults.reject(account_fetch(key).request(), "cache discovery blackout");
         }
         self.faults.discard_notifications(Selector::methods(&[
             "accountNotification",
             "programNotification",
         ]));
+    }
+
+    async fn reacquire_released(&self, pending: &[Pubkey], timeout: Duration) -> Result<()> {
+        // Do not lift the blackout or issue a client read until ChainSync has released the images.
+        let er = &self.er;
+        await_released(er, pending, timeout).await?;
+        self.faults.reset().await?;
+        await_fetched_value(
+            er,
+            "released accounts reacquire base state",
+            pending,
+            BASE_REWRITE,
+            timeout,
+        )
+        .await
     }
 }
 
@@ -182,43 +207,39 @@ async fn finish_undelegation(
 }
 
 /// Waits for resident state without a client fetch masking discovery failures.
-async fn await_local_value(
+async fn await_mirror_value(er: &ErCtx, what: &str, keys: &[Pubkey], expected: u64) -> Result<()> {
+    er.api()
+        .await_query(what, async || {
+            let accounts = er.local_accounts(&[program::ID], keys).await?;
+            Ok(wait::check(check_value(&accounts, expected)))
+        })
+        .await
+}
+
+async fn await_released(er: &ErCtx, keys: &[Pubkey], timeout: Duration) -> Result<()> {
+    // Scan the pending owner first: a DLP-to-program transition must not look like deletion.
+    let [program, dlp] = ACCOUNT_OWNERS;
+    wait::observe("accounts leave the resident cache", timeout, async || {
+        let accounts = er.local_accounts(&[dlp, program], keys).await?;
+        let resident = accounts.iter().flatten().count();
+        Ok(wait::when(resident == 0, resident))
+    })
+    .await?;
+    Ok(())
+}
+
+/// Retry explicit reads when a replacement watch is not ready yet.
+async fn await_fetched_value(
     er: &ErCtx,
     what: &str,
     keys: &[Pubkey],
     expected: u64,
-) -> Result<Vec<Option<Account>>> {
-    er.api()
-        .await_query(what, async || {
-            let accounts = er.local_accounts(&ACCOUNT_OWNERS, keys).await?;
-            Ok(wait::check(
-                check_value(&accounts, expected).map(|()| accounts),
-            ))
-        })
-        .await
-}
-
-async fn await_released(er: &ErCtx, keys: &[Pubkey]) -> Result<()> {
-    er.api()
-        .await_query("accounts leave the resident cache", async || {
-            let accounts = er.local_accounts(&ACCOUNT_OWNERS, keys).await?;
-            let resident = accounts.iter().filter(|account| account.is_some()).count();
-            Ok(wait::when(resident == 0, resident))
-        })
-        .await?;
-    Ok(())
-}
-
-/// A read that races release may not establish a new subscription.
-async fn await_fetched_value(er: &ErCtx, what: &str, keys: &[Pubkey], expected: u64) -> Result<()> {
-    er.api()
-        .await_query(what, async || {
-            Ok(wait::check(check_value(
-                &er.accounts(keys).await?,
-                expected,
-            )))
-        })
-        .await
+    timeout: Duration,
+) -> Result<()> {
+    wait::retry(what, timeout, async || {
+        check_value(&er.accounts(keys).await?, expected)
+    })
+    .await
 }
 
 fn check_value(accounts: &[Option<Account>], expected: u64) -> Result<()> {

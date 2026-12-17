@@ -17,9 +17,8 @@ use tokio::time;
 use tracing::instrument;
 
 use super::{
-    await_fetched_value, await_released, cache_evictions, churn_cache, delegate_cells,
-    finish_undelegation, hold_undelegation, CacheLifecycle, BASE_REFRESH, BASE_REWRITE,
-    CACHE_CAPACITY, ER_WRITE,
+    await_fetched_value, churn_cache, delegate_cells, finish_undelegation, hold_undelegation,
+    CacheLifecycle, BASE_REFRESH, BASE_REWRITE, CACHE_CAPACITY, ER_WRITE,
 };
 use crate::{program::layout, ACCOUNT_OWNERS, ACCOUNT_SPACE, PAYER_LAMPORTS};
 
@@ -57,12 +56,11 @@ impl CacheLifecycle {
     pub(super) async fn pressure(&self, pool: &[Pubkey]) -> Result<()> {
         let (accounts, settlement) = self.prepare_accounts().await?;
         let er = &self.er;
-        let evictions = cache_evictions(er).await?;
         let mut traffic = Traffic::new(er, &accounts)?;
         let protected = accounts.keys.len();
         time::timeout(SCENARIO_TIMEOUT, async {
             traffic.progress(protected).await.context("warmed traffic starts")?;
-            traffic.during(protected, churn_cache(er, pool, evictions)).await?;
+            traffic.during(protected, churn_cache(er, pool)).await?;
             self.blackout_discovery(&accounts.keys);
             traffic
                 .progress(protected)
@@ -145,24 +143,14 @@ impl CacheLifecycle {
         finish_undelegation(&self.base, settlement, pending, accounts.pending_images()).await?;
         let cells = self.base.cells(REDLINE, &accounts.funder);
         cells.write(BASE_REWRITE, pending).await?;
-        // ChainSync can spend a separate HTTP retry budget on each pending account.
-        time::timeout(Duration::from_secs(30), await_released(er, pending))
-            .await
-            .context("ER did not release the completed undelegation within the deadline")??;
-        self.faults.reset().await?;
-        await_fetched_value(
-            er,
-            "released accounts reacquire base state",
-            pending,
-            BASE_REWRITE,
-        )
-        .await?;
+        self.reacquire_released(pending, TIMEOUT).await?;
         cells.write(BASE_REFRESH, readonly).await?;
         await_fetched_value(
             er,
             "final readonly mirror synchronized",
             readonly,
             BASE_REFRESH,
+            TIMEOUT,
         )
         .await?;
         let local = er.local_accounts(&ACCOUNT_OWNERS, readonly).await?;

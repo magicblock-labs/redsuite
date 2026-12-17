@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
 };
 
-use anyhow::{anyhow, ensure, Context};
+use anyhow::{anyhow, ensure, Context, Error};
 use instruction::Instruction;
 use pubkey::Pubkey;
 use redsuite_core::{
@@ -687,7 +687,7 @@ async fn cycle(
     lane: &mut Lane,
     session: &Session,
     tallies: Option<&RefCell<Tallies>>,
-) -> std::result::Result<(), Failure> {
+) -> std::result::Result<(), (Trace, Error)> {
     while let Some(state) = lane.state.cycle {
         let event = state.step.event(state.recipe);
         if let Some(tallies) = tallies {
@@ -709,7 +709,7 @@ async fn cycle(
             }
         }
         if let Err(error) = result {
-            return Err(trace.failure(lane.key, &error));
+            return Err((trace, error));
         }
     }
     Ok(())
@@ -735,8 +735,8 @@ pub(crate) async fn run(
         report.stage("recover_lifecycle", None, None);
         let mut failed = false;
         for lane in &mut lanes {
-            if let Err(failure) = cycle(lane, session, None).await {
-                report.add_failures([failure]);
+            if let Err((trace, error)) = cycle(lane, session, None).await {
+                report.add_failures([trace.failure(lane.key, &error)]);
                 failed = true;
             }
         }
@@ -775,12 +775,12 @@ pub(crate) async fn run(
             };
             let result = match lane.start(session, Recipe::at(index - 1), &mut trace).await {
                 Ok(()) => cycle(lane, session, Some(tallies)).await,
-                Err(error) => Err(trace.failure(lane.key, &error)),
+                Err(error) => Err((trace, error)),
             };
             let mut tallies = tallies.borrow_mut();
             match result {
                 Ok(()) => tallies.completed += 1,
-                Err(failure) => tallies.failures.push(failure),
+                Err((trace, error)) => tallies.failures.push(trace.failure(lane.key, &error)),
             }
             available.borrow_mut().push_back(lane);
         })

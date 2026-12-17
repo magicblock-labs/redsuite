@@ -1,12 +1,6 @@
-use std::{
-    collections::{HashMap, VecDeque},
-    marker::PhantomData,
-    ops::ControlFlow::{self, Continue},
-    rc::Rc,
-};
+use std::{collections::VecDeque, marker::PhantomData, rc::Rc};
 
 use anyhow::{ensure, Context};
-use json::{LazyValue, Value};
 use pubkey::Pubkey;
 use serde::{de::DeserializeOwned, Serialize};
 use signature::Signature;
@@ -20,68 +14,19 @@ use url::Url;
 
 use super::{
     rpc::NO_PARAMS,
-    subscription::{self, Connection, SubscriptionState, Topic},
+    subscription::{self, Connection, Topic},
     NETWORK_TIMEOUT,
 };
 use crate::Result;
 
-#[derive(Default)]
-struct EventBuffer {
-    last_key: u64,
-    by_key: HashMap<u64, VecDeque<Value>>,
-    malformed: usize,
-}
-
-impl SubscriptionState for EventBuffer {
-    type Key = u64;
-
-    fn on_malformed(&mut self) {
-        self.malformed += 1;
-    }
-}
-
-impl EventBuffer {
-    fn pop<T: DeserializeOwned>(&mut self, key: u64) -> Result<Option<T>> {
-        ensure!(
-            self.malformed == 0,
-            "malformed subscription payloads: {}",
-            self.malformed
-        );
-        self.by_key
-            .get_mut(&key)
-            .and_then(VecDeque::pop_front)
-            .map(|value| json::from_value(&value).map_err(Into::into))
-            .transpose()
-    }
-
-    fn register(&mut self) -> u64 {
-        self.last_key += 1;
-        self.by_key.insert(self.last_key, VecDeque::new());
-        self.last_key
-    }
-
-    fn observe(&mut self, key: u64, payload: &LazyValue<'_>) -> ControlFlow<()> {
-        match json::from_str(payload.as_raw_str()) {
-            Ok(event) => {
-                if let Some(events) = self.by_key.get_mut(&key) {
-                    events.push_back(event);
-                }
-            }
-            Err(_) => self.malformed += 1,
-        }
-        Continue(())
-    }
-}
-
 #[derive(Clone)]
 pub struct EventSubscriptions {
-    connection: Rc<Connection<EventBuffer>>,
+    connection: Rc<Connection>,
 }
 
 impl EventSubscriptions {
     pub async fn connect(url: &Url) -> Result<Self> {
-        let connection =
-            Connection::connect(url, EventBuffer::default(), EventBuffer::observe).await?;
+        let connection = Connection::connect(url).await?;
         Ok(Self { connection: Rc::new(connection) })
     }
 

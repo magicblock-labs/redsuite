@@ -7,7 +7,7 @@ pub mod dlp;
 #[path = "../../shared/fixtures.rs"]
 mod fixtures;
 pub mod frontend;
-pub mod host;
+mod host;
 pub mod logging;
 pub mod netfault;
 pub mod prep;
@@ -19,14 +19,13 @@ mod resources;
 pub mod runner;
 pub mod scenario;
 pub mod signed;
-pub mod stats;
 pub mod system;
 pub mod topology;
 pub mod transport;
 pub mod wait;
 
 pub use account::Account;
-pub use api::{Api, Metrics, MetricsDelta, SendBody};
+pub use api::{Api, Metrics};
 pub use context::{BaseCtx, ChainCtx, ErClient, ErCtx, TxSender};
 pub use resources::LaunchRecord;
 pub use scenario::{PrivateErScenario, RunRecord, Scenario};

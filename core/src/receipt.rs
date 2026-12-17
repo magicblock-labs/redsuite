@@ -20,11 +20,7 @@ use crate::{
     BaseCtx, ChainCtx, ErCtx, Result,
 };
 
-pub const INTENT_FAILED_CODE: u32 = 0x7461_636F;
-
 pub const COMMIT_LIMIT_ERR: u32 = 0xA000_0000;
-
-pub const INTENT_TOO_LARGE_ERR: u32 = 0xA000_0002;
 
 pub const SPONSORED_COMMIT_LIMIT: u64 = 10;
 
@@ -45,7 +41,7 @@ pub struct CommitReceipt {
     pub excluded: Vec<Pubkey>,
     pub base_signatures: Vec<Signature>,
     pub requested_undelegation: bool,
-    // set when the intent failed; the receipt tx then errs INTENT_FAILED_CODE
+    // Set when the intent, not just the receipt transaction, failed.
     pub error_message: Option<String>,
     pub receipt_err_code: Option<u32>,
 }

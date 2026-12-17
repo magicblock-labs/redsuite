@@ -328,6 +328,7 @@ impl Channels {
     ) -> Result<FailureSignals> {
         let (mut account_seen, mut logs_seen, mut signature_seen) = (false, false, false);
         let mut failures = FailureSignals::default();
+        let expect_yellowstone = probe.is_some_and(|probe| probe.error.is_some());
         let mut settling = false;
         let deadline = sleep(TIMEOUT);
         tokio::pin!(deadline);
@@ -363,13 +364,19 @@ impl Channels {
                     failures.yellowstone = true;
                 }
             }
-            if !settling && account_seen && logs_seen && signature_seen {
+            // The control orders earlier events on each WebSocket, but not on Yellowstone.
+            if !settling
+                && account_seen
+                && logs_seen
+                && signature_seen
+                && (!expect_yellowstone || failures.yellowstone)
+            {
                 let until = deadline.deadline().min(Instant::now() + grace);
                 deadline.as_mut().reset(until);
                 settling = true;
             }
         }
-        if !settling {
+        if !(account_seen && logs_seen && signature_seen) {
             let missing: Vec<_> =
                 [(account_seen, "account"), (logs_seen, "logs"), (signature_seen, "signature")]
                     .into_iter()

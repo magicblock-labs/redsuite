@@ -3,10 +3,8 @@ use std::{collections::HashMap, rc::Rc, result};
 use account::Account;
 use anyhow::Context;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use bytes::Bytes;
 use hash::Hash;
 use json::{Deserialize, Serialize};
-use jsonrpc_core::{Output, Response as RpcResponse};
 use pubkey::Pubkey;
 use reqwest::{Client, StatusCode};
 use serde::de::DeserializeOwned;
@@ -42,12 +40,7 @@ pub use wait::AccountWatch;
 
 pub use crate::transport::rpc::{account_config, RpcError};
 use crate::{
-    transport::{
-        events::EventSubscriptions,
-        http,
-        rpc::{self, NO_PARAMS},
-        NETWORK_TIMEOUT,
-    },
+    transport::{events::EventSubscriptions, http, rpc::NO_PARAMS, NETWORK_TIMEOUT},
     Result,
 };
 
@@ -121,11 +114,6 @@ pub fn transaction_logs(meta: &UiTransactionStatusMeta) -> &[String] {
         OptionSerializer::Some(logs) => logs,
         OptionSerializer::None | OptionSerializer::Skip => &[],
     }
-}
-
-pub struct SendBody {
-    body: Bytes,
-    count: usize,
 }
 
 /// HTTP RPC and lazily shared WebSocket subscriptions on the current `LocalSet`.
@@ -306,40 +294,6 @@ impl Api {
         Ok((encode(tx)?, config))
     }
 
-    pub fn send_body(transactions: &[Transaction]) -> Result<SendBody> {
-        let requests: Vec<_> = transactions
-            .iter()
-            .enumerate()
-            .map(|(index, tx)| {
-                let params = Self::send_params(tx)?;
-                rpc::request(index as u64 + 1, RpcRequest::SendTransaction, &params)
-            })
-            .collect::<Result<_>>()?;
-        let body = match requests.as_slice() {
-            [one] => json::to_vec(one)?,
-            _ => json::to_vec(&requests)?,
-        };
-        Ok(SendBody {
-            body: body.into(),
-            count: transactions.len(),
-        })
-    }
-
-    pub async fn send_prepared(&self, body: &SendBody) -> Result<usize> {
-        if body.count == 0 {
-            return Ok(0);
-        }
-        let response: RpcResponse =
-            self.rpc.post(RpcRequest::SendTransaction, body.body.clone()).await?;
-        let rejected = match response {
-            RpcResponse::Single(reply) => usize::from(matches!(reply, Output::Failure(_))),
-            RpcResponse::Batch(replies) => {
-                replies.iter().filter(|reply| matches!(reply, Output::Failure(_))).count()
-            }
-        };
-        Ok(rejected)
-    }
-
     pub async fn send_transaction(&self, tx: &Transaction) -> Result<Signature> {
         self.try_send_transaction(tx).await?.map_err(Into::into)
     }
@@ -476,24 +430,13 @@ impl Metrics {
     }
 
     pub fn value_sum(&self, name: &str) -> Option<f64> {
-        self.sum_series(name, |_, value| value)
-    }
-
-    fn sum_series(&self, name: &str, value: impl Fn(&str, f64) -> f64) -> Option<f64> {
-        let label_prefix = format!("{name}{{");
-        let mut sum = 0.0;
-        let mut matched = false;
+        let mut sum = None;
         for (key, sample) in &self.0 {
-            if key.starts_with(&label_prefix) {
-                matched = true;
-                sum += value(key, *sample);
+            if key.strip_prefix(name).is_some_and(|suffix| suffix.starts_with('{')) {
+                *sum.get_or_insert(0.0) += sample;
             }
         }
-        if matched {
-            Some(sum)
-        } else {
-            self.get(name).map(|sample| value(name, sample))
-        }
+        sum.or_else(|| self.get(name))
     }
 
     pub fn parse(text: &str) -> Self {
@@ -540,67 +483,5 @@ impl MetricsCollector {
 
     pub async fn scrape(&self) -> Result<Metrics> {
         Ok(Metrics::parse(&http::get(&self.client, &self.url).await?))
-    }
-}
-
-#[derive(Debug)]
-pub struct MetricsDelta {
-    before: Metrics,
-    after: Metrics,
-}
-
-impl MetricsDelta {
-    pub fn new(before: Metrics, after: Metrics) -> Self {
-        Self { before, after }
-    }
-
-    pub fn counter(&self, name: &str) -> Option<f64> {
-        let after = self.after.get(name)?;
-        Some(after - self.before.get(name).unwrap_or(0.0))
-    }
-
-    pub fn gauge(&self, name: &str) -> Option<f64> {
-        self.after.get(name)
-    }
-
-    pub fn histogram_avg(&self, name: &str) -> Option<f64> {
-        histogram_average(
-            self.counter(&suffixed(name, "_count"))?,
-            self.counter(&suffixed(name, "_sum"))?,
-        )
-    }
-
-    pub fn counter_all(&self, name: &str) -> Option<f64> {
-        self.after.sum_series(name, |key, after| {
-            after - self.before.get(key).unwrap_or(0.0)
-        })
-    }
-
-    // Window average over ALL series of a (possibly labeled) histogram.
-    pub fn histogram_avg_all(&self, name: &str) -> Option<f64> {
-        histogram_average(
-            self.counter_all(&format!("{name}_count"))?,
-            self.counter_all(&format!("{name}_sum"))?,
-        )
-    }
-
-    pub fn before(&self) -> &Metrics {
-        &self.before
-    }
-}
-
-fn histogram_average(count: f64, sum: f64) -> Option<f64> {
-    if count <= 0.0 {
-        None
-    } else {
-        Some(sum / count)
-    }
-}
-
-// mbv_x{kind="y"} + _sum → mbv_x_sum{kind="y"}
-fn suffixed(name: &str, suffix: &str) -> String {
-    match name.find('{') {
-        Some(i) => format!("{}{}{}", &name[..i], suffix, &name[i..]),
-        None => format!("{name}{suffix}"),
     }
 }

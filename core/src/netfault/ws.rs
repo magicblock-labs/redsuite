@@ -256,9 +256,13 @@ impl Reply {
             }
             Decision::Release => self.text,
             Decision::Rewrite(operation, edit) => {
+                let request_id = self.parsed.get("id").cloned();
                 edit(&operation, &mut self.parsed);
-                // A rewrite can turn the ACK into an error or change its ID.
-                self.ack = self.ack.filter(|sub| subscribe_id(&self.parsed) == Some(sub.id));
+                // Only an ACK the validator can associate with this request counts as live.
+                self.ack = self.ack.filter(|sub| {
+                    self.parsed.get("id") == request_id.as_ref()
+                        && subscribe_id(&self.parsed) == Some(sub.id)
+                });
                 self.parsed.to_string().into()
             }
         };

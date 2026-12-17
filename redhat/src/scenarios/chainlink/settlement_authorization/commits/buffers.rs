@@ -8,9 +8,7 @@ use magic_api::{
     OUTBOX_INTENT_PROGRAM_ID,
 };
 use message::{Message, VersionedMessage};
-use redsuite_core::{
-    netfault::Selector, programs::CellId, redline::causal::compute_unit_limit, signed::Signed,
-};
+use redsuite_core::{netfault::Selector, programs::CellId, signed::Signed};
 use std::time::Duration;
 
 const OUTBOX_INTENT_SEED: &[u8] = b"outbox-intent";
@@ -18,6 +16,16 @@ const OUTBOX_INTENT_DISCRIMINATOR: &[u8] = b"obintent";
 const OUTBOX_BUNDLE_BODY: usize = 256;
 const CONTROL_INDEX: u64 = 108;
 const BUFFER_HISTORY_LIMIT: usize = 64;
+
+fn max_compute_budget() -> Instruction {
+    let mut data = vec![2];
+    data.extend_from_slice(&1_400_000u32.to_le_bytes());
+    Instruction {
+        program_id: sdk_ids::compute_budget::ID,
+        accounts: Vec::new(),
+        data,
+    }
+}
 
 pub(in super::super) fn outbox_intent_pda(intent_id: u64) -> Pubkey {
     Pubkey::find_program_address(
@@ -235,7 +243,7 @@ impl SettlementAuthorization {
                 .submit_and_confirm(
                     attacker,
                     &[
-                        compute_unit_limit(1_400_000),
+                        max_compute_budget(),
                         create,
                         REDSHIFT.delegate(
                             attacker.pubkey(),
@@ -289,7 +297,7 @@ impl SettlementAuthorization {
             .submit_and_confirm(
                 attacker,
                 &[
-                    compute_unit_limit(1_400_000),
+                    max_compute_budget(),
                     REDSHIFT
                         .batch()
                         .fill(&large, 0xa5a5_a5a5_a5a5_a5a5, 1)
@@ -527,7 +535,7 @@ impl SettlementAuthorization {
             .submit_and_confirm(
                 attacker,
                 &[
-                    compute_unit_limit(1_400_000),
+                    max_compute_budget(),
                     REDSHIFT
                         .batch()
                         .add(&large, 1)

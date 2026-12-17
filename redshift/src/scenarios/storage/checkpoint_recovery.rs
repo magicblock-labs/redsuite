@@ -5,7 +5,8 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{ensure, Context};
+use account::Account;
+use anyhow::{bail, ensure, Context};
 use keypair::Keypair;
 use ledger::testkit::PublishedLedger;
 use pubkey::Pubkey;
@@ -14,6 +15,7 @@ use redsuite_core::{
     api::transaction_meta,
     programs::{CellHeader, REDSHIFT},
     signed::Signed,
+    system,
     transaction_types::{
         EncodedConfirmedTransactionWithStatusMeta as TransactionInfo, UiTransactionError,
     },
@@ -47,9 +49,12 @@ impl State {
         Ok(())
     }
 
-    fn decode(accounts: &[Option<account::Account>]) -> Result<State> {
-        let payer = accounts[0].as_ref().context("fee payer missing")?;
-        let cell = accounts[1].as_ref().context("cell missing")?;
+    fn decode(accounts: &[Option<Account>]) -> Result<State> {
+        let [payer, cell] = accounts else {
+            bail!("expected images for the fee payer and the cell");
+        };
+        let payer = payer.as_ref().context("fee payer missing")?;
+        let cell = cell.as_ref().context("cell missing")?;
         Ok(State {
             payer_lamports: payer.lamports,
             cell_lamports: cell.lamports,
@@ -104,7 +109,9 @@ struct Workload {
 impl Workload {
     async fn check(&self, er: &ErCtx, expected: &State) -> Result<()> {
         let [payer, cell] = self.keys;
-        let actual = State::decode(&er.accounts(&self.keys).await?)?;
+        // A public account read could reacquire a missing account and conceal a recovery gap.
+        let images = er.local_accounts(&[system::system_id(), REDSHIFT.id()], &self.keys).await?;
+        let actual = State::decode(&images)?;
         ensure!(
             &actual == expected,
             "checkpoint state mismatch for payer {payer} and cell {cell}: expected {expected:?}, got {actual:?}"
@@ -116,7 +123,11 @@ impl Workload {
         self.next_id = self.next_id.checked_add(1).context("transaction ids exhausted")?;
         let id = self.next_id;
         let tx = Signed::new(er, &self.payer, self.owner, id, id.is_multiple_of(2), None).await?;
-        tx.send(er).await??;
+        let acknowledged = tx.send(er).await??;
+        ensure!(
+            acknowledged == tx.signature.to_string(),
+            "wrong signature for write {id}"
+        );
         Ok(Write {
             id,
             signature: tx.signature,
@@ -192,6 +203,12 @@ impl Workload {
                 );
                 protected.push((signature, receipt));
             }
+        }
+        for signature in tail.keys() {
+            ensure!(
+                er.api().get_transaction(signature).await?.is_none(),
+                "unpublished write {signature} appears in recovered history"
+            );
         }
         self.check(er, expected).await.with_context(|| {
             format!(

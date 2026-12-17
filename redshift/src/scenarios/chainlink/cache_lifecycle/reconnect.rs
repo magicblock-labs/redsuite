@@ -1,15 +1,15 @@
 use std::{rc::Rc, time::Duration};
 
 use super::{
-    account_fetch, await_local_value, await_released, check_value, delegate_cells,
-    finish_undelegation, hold_undelegation, BASE_REFRESH, BASE_REWRITE, ER_WRITE,
+    account_fetch, await_fetched_value, await_mirror_value, await_released, check_value,
+    delegate_cells, finish_undelegation, hold_undelegation, BASE_REFRESH, BASE_REWRITE, ER_WRITE,
 };
 use crate::{ACCOUNT_OWNERS, ACCOUNT_SPACE, PAYER_LAMPORTS};
 use anyhow::{ensure, Context};
 use redsuite_core::{
     netfault::{Faults, Selector},
     programs::REDLINE,
-    wait, BaseCtx, ChainCtx, ErCtx, Result, Scenario,
+    BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -50,17 +50,20 @@ impl Scenario for WsReconnect {
         let protected = er.local_accounts(&ACCOUNT_OWNERS, keys).await?;
         check_value(&protected, ER_WRITE)?;
 
-        er.local_accounts(&ACCOUNT_OWNERS, mirrors).await?[0]
-            .as_ref()
+        er.local_account(&ACCOUNT_OWNERS, &mirror)
+            .await?
             .context("mirror not resident before disconnect")?;
         let cut = self.faults.cut_ws_account(&mirror, TIMEOUT).await?;
-        await_released(er, mirrors).await?;
+        await_released(er, mirrors, TIMEOUT).await?;
 
         cells.write(BASE_REWRITE, mirrors).await?;
-        // Reads can fail until the replacement socket is ready to subscribe.
-        wait::retry("read reacquires the evicted mirror", TIMEOUT, async || {
-            check_value(&[er.account(&mirror).await?], BASE_REWRITE)
-        })
+        await_fetched_value(
+            er,
+            "read reacquires the evicted mirror",
+            mirrors,
+            BASE_REWRITE,
+            TIMEOUT,
+        )
         .await?;
         self.faults.await_ws_account(&mirror, cut, TIMEOUT).await?;
         ensure!(
@@ -69,23 +72,29 @@ impl Scenario for WsReconnect {
         );
 
         // Only the replacement account watch can deliver this new value.
-        self.faults.stall(account_fetch(&mirror).response());
-        self.faults
+        let fetch = self.faults.reject(
+            account_fetch(&mirror).request(),
+            "replacement watch must refresh the mirror",
+        );
+        let notifications = self
+            .faults
             .discard_notifications(Selector::method("programNotification").account(&mirror));
         cells.write(BASE_REFRESH, mirrors).await?;
-        await_local_value(
+        await_mirror_value(
             er,
             "post-reconnect write reaches the resident mirror",
             mirrors,
             BASE_REFRESH,
         )
         .await?;
+        fetch.remove();
+        notifications.remove();
 
         finish_undelegation(&self.base, settlement, keys, &protected).await?;
-
-        // Base confirmation does not mean the ER has completed the handoff to a read-only mirror.
+        // Undelegation refreshes from base and installs a new watch for the settled account.
+        self.faults.await_ws_account(&key, cut, TIMEOUT).await?;
         cells.write(BASE_REWRITE, keys).await?;
-        await_local_value(
+        await_mirror_value(
             er,
             "ER has refreshed the settled account",
             keys,

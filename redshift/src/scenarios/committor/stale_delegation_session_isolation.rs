@@ -25,6 +25,7 @@ const INTERCEPT_TIMEOUT: Duration = Duration::from_secs(60);
 const STALE_SLOTS: u64 = 13;
 const RECOVERY_SLOTS: u64 = 25;
 const CANARY_LAMPORTS: u64 = 1_000_000;
+const CELL_OWNERS: [Pubkey; 2] = [REDSHIFT.id(), dlp::DELEGATION_PROGRAM_ID];
 
 fn value(case: u64, step: u64) -> u64 {
     100 * case + step
@@ -93,7 +94,7 @@ impl SessionB {
             "stale work advanced the base commit nonce"
         );
         ensure!(
-            er.account(&self.account).await?.as_ref() == Some(&self.local),
+            er.local_account(&CELL_OWNERS, &self.account).await?.as_ref() == Some(&self.local),
             "the new session's ER image changed"
         );
         Ok(())
@@ -143,9 +144,10 @@ impl Canary {
             .await_query(
                 "old ER processes the frame following the stale notification",
                 async || {
-                    let accounts =
-                        er.local_accounts(&[sdk_ids::system_program::ID], &[self.address]).await?;
-                    let balance = accounts[0].as_ref().map(|account| account.lamports);
+                    let balance = er
+                        .local_account(&[system::system_id()], &self.address)
+                        .await?
+                        .map(|account| account.lamports);
                     Ok(wait::when(balance == Some(self.lamports), balance))
                 },
             )
@@ -279,7 +281,10 @@ async fn isolate(
     let session = SessionB {
         account,
         base_id: base_value,
-        local: session_b.account(&account).await?.context("session-b ER image missing")?,
+        local: session_b
+            .local_account(&CELL_OWNERS, &account)
+            .await?
+            .context("session-b ER image missing")?,
         nonce: crate::last_commit_id(base, &account).await?,
     };
 
@@ -360,10 +365,7 @@ impl Scenario for StaleDelegationSessionIsolation {
                 settings: Box::new(|params| {
                     params.chainsync.websocket.0[0].max_connections = 1;
                     params.chainsync.grpc.push(params.chainsync.grpc[0].clone());
-                    // Keep both lifecycle feeds while making the canary exclusively WS-driven.
-                    for stream in &mut params.chainsync.grpc {
-                        stream.duplication_delay = Duration::from_secs(3600);
-                    }
+                    topology::defer_grpc_account_watches(params);
                 }),
                 ..Default::default()
             },
