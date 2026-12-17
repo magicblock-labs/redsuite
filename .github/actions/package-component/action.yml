@@ -13,47 +13,51 @@ outputs:
   platform:
     description: Native target triple reported by the packager
     value: ${{ steps.recipe.outputs.platform }}
+  directory:
+    description: Directory that contains the archives and checksum sidecars
+    value: ${{ steps.layout.outputs.directory }}
 
 runs:
   using: composite
   steps:
-    - name: Identify packaging inputs
-      id: inputs
+    - name: Resolve archive path and cache inputs
+      id: layout
       shell: bash
       env:
         COMPONENT: ${{ inputs.component }}
       run: |
-        # Hash tracked inputs so unrelated source changes don't rebuild components.
+        # Runner manifests identify the exact commit; shared components only need
+        # invalidation when their packaging or build inputs change.
         case "$COMPONENT" in
           runner)
             source=$(git rev-parse HEAD)
-            build=target/release
             ;;
           fixtures|runtime)
             paths=(.cargo Cargo.toml Cargo.lock rust-toolchain.toml LICENSE shared xtask
                    .github/actions/package-component .github/workflows/package-release.yml)
             if [[ "$COMPONENT" == fixtures ]]; then
               paths+=(programs)
-              build=target/sbf
-            else
-              build=target/package-cache
             fi
             source=$(git ls-tree HEAD -- "${paths[@]}" | git hash-object --stdin)
             ;;
+          *)
+            echo "Unknown release component: $COMPONENT" >&2
+            exit 1
+            ;;
         esac
-        printf 'source=%s\nbuild=%s\n' "$source" "$build" >> "$GITHUB_OUTPUT"
+        printf 'source=%s\ndirectory=target/%s-assets\n' "$source" "$COMPONENT" >> "$GITHUB_OUTPUT"
 
     - name: Restore exact release archives
       id: archives
-      uses: actions/cache@v6
+      uses: actions/cache@v6.1.0
       with:
-        path: target/${{ inputs.component }}-assets
+        path: ${{ steps.layout.outputs.directory }}
         # Reuse finished archives only for identical inputs, never from a rolling cache.
-        key: redsuite-archives-v2-${{ inputs.component }}-${{ inputs.image }}-${{ runner.arch }}-${{ steps.inputs.outputs.source }}
+        key: redsuite-archives-v2-${{ inputs.component }}-${{ inputs.image }}-${{ runner.arch }}-${{ steps.layout.outputs.source }}
 
     - name: Cache Cargo dependencies
       if: steps.archives.outputs.cache-hit != 'true'
-      uses: actions/cache@v6
+      uses: actions/cache@v6.1.0
       with:
         path: |
           ~/.cargo/registry
@@ -65,28 +69,30 @@ runs:
 
     - name: Cache the packaging tool build
       if: steps.archives.outputs.cache-hit != 'true'
-      uses: actions/cache@v6
+      uses: actions/cache@v6.1.0
       with:
         path: target/debug
-        key: redsuite-xtask-v1-${{ inputs.image }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+        key: redsuite-xtask-v1-${{ inputs.image }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
         restore-keys: |
           redsuite-xtask-v1-${{ inputs.image }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}-
           redsuite-xtask-v1-${{ inputs.image }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
 
-    - name: Restore component build outputs
+    # Keep one runner build cache per toolchain and lockfile on the default
+    # branch. Cargo rebuilds changed sources; the cache need not follow HEAD.
+    - name: Restore runner build outputs
       id: build
-      if: steps.archives.outputs.cache-hit != 'true'
-      uses: actions/cache/restore@v6
+      if: inputs.component == 'runner' && steps.archives.outputs.cache-hit != 'true'
+      uses: actions/cache/restore@v6.1.0
       with:
-        path: ${{ steps.inputs.outputs.build }}
-        key: redsuite-build-v1-${{ inputs.component }}-${{ inputs.image }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/**') }}-${{ hashFiles('Cargo.lock') }}-${{ steps.inputs.outputs.source }}
+        path: target/release
+        key: redsuite-build-v1-runner-${{ inputs.image }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/**') }}-${{ hashFiles('Cargo.lock') }}
         restore-keys: |
-          redsuite-build-v1-${{ inputs.component }}-${{ inputs.image }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/**') }}-${{ hashFiles('Cargo.lock') }}-
-          redsuite-build-v1-${{ inputs.component }}-${{ inputs.image }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/**') }}-
+          redsuite-build-v1-runner-${{ inputs.image }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/**') }}-${{ hashFiles('Cargo.lock') }}-
+          redsuite-build-v1-runner-${{ inputs.image }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/**') }}-
 
     - name: Cache the fixture runtime and SBF toolchain
       if: steps.archives.outputs.cache-hit != 'true' && inputs.component == 'fixtures'
-      uses: actions/cache@v6
+      uses: actions/cache@v6.1.0
       with:
         path: |
           ~/.cache/solana
@@ -100,35 +106,42 @@ runs:
       id: recipe
       shell: bash
       env:
-        COMPONENT: ${{ inputs.component }}
+        OUT: ${{ steps.layout.outputs.directory }}
         CACHE_HIT: ${{ steps.archives.outputs.cache-hit }}
       run: |
-        out="target/$COMPONENT-assets"
         if [[ "$CACHE_HIT" != true ]]; then
-          mkdir -p "$out"
+          mkdir -p "$OUT"
           cargo build --locked -p xtask
-          target/debug/xtask package metadata > "$out/recipe"
+          target/debug/xtask package metadata > "$OUT/recipe"
         fi
-        cat "$out/recipe" >> "$GITHUB_OUTPUT"
+        cat "$OUT/recipe" >> "$GITHUB_OUTPUT"
 
     - name: Check component tag
-      if: github.ref_type == 'tag'
+      if: github.ref_type == 'tag' && inputs.component != 'runner'
       shell: bash
       env:
-        COMPONENT: ${{ inputs.component }}
-        FIXTURE_TAG: ${{ steps.recipe.outputs.fixture_tag }}
-        RUNTIME_TAG: ${{ steps.recipe.outputs.runtime_tag }}
+        EXPECTED_TAG: ${{ inputs.component == 'runtime' && steps.recipe.outputs.runtime_tag || steps.recipe.outputs.fixture_tag }}
       run: |
-        case "$COMPONENT" in
-          fixtures) test "$GITHUB_REF_NAME" = "$FIXTURE_TAG" ;;
-          runtime) test "$GITHUB_REF_NAME" = "$RUNTIME_TAG" ;;
-        esac
+        if [[ "$GITHUB_REF_NAME" != "$EXPECTED_TAG" ]]; then
+          echo "Tag $GITHUB_REF_NAME does not match $EXPECTED_TAG in shared/components.toml" >&2
+          exit 1
+        fi
 
-    - name: Install dependencies for native Agave builds
+    - name: Prepare dependencies for macOS source builds
       if: steps.archives.outputs.cache-hit != 'true' && inputs.component == 'runtime' && runner.os == 'macOS'
       shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: '1'
       run: |
-        brew install llvm protobuf
+        missing=()
+        for formula in llvm protobuf; do
+          if [[ -z "$(brew list --versions "$formula")" ]]; then
+            missing+=("$formula")
+          fi
+        done
+        if (( ${#missing[@]} )); then
+          brew install "${missing[@]}"
+        fi
         echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
 
     - name: Build release archives
@@ -136,29 +149,28 @@ runs:
       shell: bash
       env:
         COMPONENT: ${{ inputs.component }}
+        OUT: ${{ steps.layout.outputs.directory }}
       run: |
-        out="target/$COMPONENT-assets"
         case "$COMPONENT" in
           runner)
             cargo build --release --locked -p redsuite
-            target/debug/xtask package runner target/release/redsuite "$out"
+            target/debug/xtask package runner target/release/redsuite "$OUT"
             ;;
           fixtures)
             CARGO_TARGET_DIR="$PWD/target/sbf" \
-              target/debug/xtask package fixtures "$PWD" "$out"
+              target/debug/xtask package fixtures "$PWD" "$OUT"
             ;;
           runtime)
-            target/debug/xtask package runtime "$out"
+            target/debug/xtask package runtime "$OUT"
             ;;
         esac
 
-    # Runner releases run on the default branch, so later releases can reuse this build.
     - name: Save runner build outputs for future releases
       if: >-
         inputs.component == 'runner' &&
         steps.archives.outputs.cache-hit != 'true' &&
         steps.build.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@v6.1.0
       with:
-        path: ${{ steps.inputs.outputs.build }}
+        path: target/release
         key: ${{ steps.build.outputs.cache-primary-key }}
