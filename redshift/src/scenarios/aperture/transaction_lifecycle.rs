@@ -141,7 +141,7 @@ async fn execute(
     Ok(pending)
 }
 
-impl Scenario<(), Coverage> for TransactionLifecycle {
+impl Scenario<Coverage> for TransactionLifecycle {
     async fn setup(base: Rc<BaseCtx>, er: ErCtx, coverage: Coverage) -> Result<Self> {
         Ok(Self { base, er, coverage })
     }

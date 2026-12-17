@@ -29,10 +29,15 @@ pub struct AccountWatch {
     subscriptions: Vec<Subscription<Response<UiAccount>>>,
     accounts: Vec<Option<Account>>,
     seen: Vec<bool>,
+    last_slot: Option<u64>,
     deadline: time::Instant,
 }
 
 impl AccountWatch {
+    pub fn last_slot(&self) -> Option<u64> {
+        self.last_slot
+    }
+
     /// Seed an existing-state observation without refetching on subsequent updates.
     pub fn seed(&mut self, accounts: Vec<Option<Account>>) -> Result<()> {
         ensure!(
@@ -64,6 +69,7 @@ impl AccountWatch {
                     .with_context(|| {
                         format!("{what}: {error:#}; accounts={:?}", self.addresses)
                     })??;
+            self.last_slot = Some(update.context.slot);
             let account = decode_account(update.value)?;
             // Account subscriptions report closure as the empty system account.
             self.accounts[index] = (account != Account::default()).then_some(account);
@@ -163,6 +169,7 @@ impl Api {
             subscriptions,
             accounts: vec![None; addresses.len()],
             seen: vec![false; addresses.len()],
+            last_slot: None,
             deadline,
         })
     }
@@ -174,6 +181,40 @@ impl Api {
         observe: impl AsyncFnMut() -> Result<ControlFlow<T, Error>>,
     ) -> Result<T> {
         wait::observe(what, NETWORK_TIMEOUT, observe).await
+    }
+
+    /// Wait for the ER's public view to distinguish a delegated account from a mirror.
+    pub async fn await_delegation(
+        &self,
+        account: &Pubkey,
+        delegated: bool,
+        what: &str,
+    ) -> Result<()> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Status {
+            is_delegated: bool,
+        }
+        self.await_query(what, async || {
+            let status: Status = self
+                .call(
+                    solana_rpc_client_types::request::RpcRequest::Custom {
+                        method: "getDelegationStatus",
+                    },
+                    &(account.to_string(),),
+                )
+                .await?;
+            let observation = if status.is_delegated == delegated {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "account {account}: expected delegated={delegated}, observed {}",
+                    status.is_delegated
+                ))
+            };
+            Ok(wait::check(observation))
+        })
+        .await
     }
 
     pub async fn await_slot(&self, slot: u64) -> Result<u64> {

@@ -1,14 +1,6 @@
-pub mod continuous;
+use std::{mem, num::NonZeroUsize, result, time::Instant};
 
-use std::{
-    env,
-    env::consts::{ARCH, OS},
-    mem,
-    num::NonZeroUsize,
-    process::Command,
-    result, thread,
-    time::Instant,
-};
+pub mod continuous;
 
 use anyhow::{ensure, Context, Error};
 
@@ -16,8 +8,6 @@ use futures_util::{future::join_all, stream::FuturesUnordered, StreamExt};
 use redsuite_core::{
     catalog::{BasePreparation, Er, ErGroup, Family, ScenarioEntry},
     config::ExecutionConfig,
-    report,
-    report::{ScenarioReport, Unit},
     topology::{self, GroupEr},
     BaseCtx, ErCtx, Result, RunRecord,
 };
@@ -28,8 +18,6 @@ use crate::{args::Run, catalog};
 const GROUP_FAILED: &str = "earlier scenario in this ER group failed";
 
 struct LaneResult {
-    label: &'static str,
-    seconds: f64,
     records: Vec<RunRecord>,
     teardown_failed: bool,
 }
@@ -92,12 +80,7 @@ impl Lane {
             seconds = format_args!("{seconds:.2}"),
             "lane finished"
         );
-        LaneResult {
-            label,
-            seconds,
-            records,
-            teardown_failed,
-        }
+        LaneResult { records, teardown_failed }
     }
 }
 
@@ -112,7 +95,6 @@ pub struct Suite {
     fresh_concurrency: NonZeroUsize,
     shared_concurrency: NonZeroUsize,
     cleanup: bool,
-    report: Option<ScenarioReport>,
 }
 
 impl Suite {
@@ -130,58 +112,17 @@ impl Suite {
             args.selections.join(" ")
         };
         let entries = catalog::select(family, &args.selections)?;
-        let mut suite = Self {
+        Ok(Self {
             family,
             selection,
             total: entries.len(),
             entries,
             config,
-            serial: serial || family == Family::Redline,
+            serial,
             fresh_concurrency,
             shared_concurrency,
             cleanup: args.cleanup,
-            report: None,
-        };
-        if family == Family::Redline {
-            suite.report = Some(suite.summary());
-        }
-        Ok(suite)
-    }
-
-    fn summary(&self) -> ScenarioReport {
-        let mut names: Vec<_> = self.entries.iter().map(|entry| entry.name(self.family)).collect();
-        names.sort();
-        let hostname = env::var("HOSTNAME")
-            .ok()
-            .or_else(|| {
-                let output = Command::new("hostname").output().ok()?;
-                Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-            })
-            .unwrap_or_else(|| "unknown".to_owned());
-        ScenarioReport::ok()
-            .setting(
-                "target",
-                if self.config.environment.as_ref().is_some_and(|env| env.er.is_some()) {
-                    "attached"
-                } else {
-                    "managed"
-                },
-            )
-            .setting("loop", self.config.loop_mode.name())
-            .setting(
-                "host",
-                format!(
-                    "{} {} {} {} cpus",
-                    hostname,
-                    OS,
-                    ARCH,
-                    thread::available_parallelism().map_or(0, |n| n.get())
-                ),
-            )
-            .setting("serial", self.serial)
-            .setting("cleanup", self.cleanup)
-            .setting("scenarios", names.join(","))
-            .setting("redline profile", self.config.profile.name())
+        })
     }
 
     fn lanes(&mut self) -> Vec<Lane> {
@@ -233,19 +174,9 @@ impl Suite {
             lanes.sort_by_key(|lane| lane.group.is_none());
             return join_all(lanes.into_iter().map(|lane| lane.run(self, base))).await;
         }
-        let started = Instant::now();
         let mut outcomes = Vec::with_capacity(lanes.len());
         for lane in lanes {
             outcomes.push(lane.run(self, base).await);
-        }
-        if outcomes.iter().any(|lane| !lane.records.is_empty()) {
-            self.report = self.report.take().map(|report| {
-                report.metric(
-                    "serial seconds",
-                    Unit::Seconds,
-                    started.elapsed().as_secs_f64(),
-                )
-            });
         }
         outcomes
     }
@@ -266,30 +197,7 @@ impl Suite {
                 "shared base setup failed");
         }
         let lanes = self.execute(&base).await;
-        let mut outcome = self.finish(&lanes);
-        if let Some(mut report) = self.report {
-            for lane in lanes.iter().filter(|lane| !self.serial && !lane.records.is_empty()) {
-                report = report.metric(
-                    format!("{} seconds", lane.label),
-                    Unit::Seconds,
-                    lane.seconds,
-                );
-            }
-            let report = report.metric(
-                "wall seconds",
-                Unit::Seconds,
-                started.elapsed().as_secs_f64(),
-            );
-            let persisted = report::persist_summary(
-                &format!("suite/{}", self.selection),
-                report,
-                &outcome,
-            )
-            .inspect_err(
-                |error| error!(error = %format_args!("{error:#}"), "suite report not persisted"),
-            );
-            outcome = outcome.and(persisted);
-        }
+        let outcome = self.finish(&lanes);
         if outcome.is_ok() {
             info!(selection = %self.selection, passed = self.total,
                 seconds = format_args!("{:.2}", started.elapsed().as_secs_f64()), "suite finished");
@@ -298,12 +206,9 @@ impl Suite {
     }
 
     fn finish(&self, lanes: &[LaneResult]) -> Result<()> {
-        let cleanup = if self.cleanup && self.config.environment.is_none() {
-            topology::down()
-        } else {
-            Ok(())
-        }
-        .inspect_err(|error| error!(error = %format_args!("{error:#}"), "stack cleanup failed"));
+        let cleanup = if self.cleanup { topology::down() } else { Ok(()) }.inspect_err(
+            |error| error!(error = %format_args!("{error:#}"), "stack cleanup failed"),
+        );
         let teardown_failed = lanes.iter().filter(|lane| lane.teardown_failed).count();
         let (mut passed, mut failed, mut not_run) = (0, 0, 0);
         for record in lanes.iter().flat_map(|lane| &lane.records) {

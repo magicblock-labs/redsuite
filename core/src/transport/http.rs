@@ -53,10 +53,10 @@ pub async fn get(client: &Client, url: &Url) -> result::Result<String, Transport
 }
 
 async fn send(request: RequestBuilder) -> result::Result<(HeaderMap, String), TransportError> {
-    let response = request.send().await?;
+    let response = request.send().await.map_err(reqwest::Error::without_url)?;
     let status = response.status();
     let headers = response.headers().clone();
-    let text = response.text().await?;
+    let text = response.text().await.map_err(reqwest::Error::without_url)?;
     if !status.is_success() {
         return Err(TransportError::Status { status, body: text });
     }

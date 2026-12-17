@@ -1,20 +1,16 @@
-use std::{future::Future, rc::Rc, sync::Arc};
+use std::future::Future;
 
 use anyhow::{ensure, Context};
 use futures_util::future::join_all;
 use keypair::Keypair;
 use pubkey::Pubkey;
 use signer::Signer;
-use solana_rpc_client_types::request::RpcRequest;
-use url::Url;
 
 use crate::{
     context::{BaseCtx, ChainCtx, ErCtx},
     dlp,
     random::Rng,
-    system,
-    transport::NETWORK_TIMEOUT,
-    wait, ErClient, Result, TxSender,
+    system, Result,
 };
 
 pub const COMMIT_FREQUENCY_MS: u32 = 1_000_000_000;
@@ -42,26 +38,6 @@ pub fn payer_from_bytes(bytes: &[u8]) -> Keypair {
 }
 
 // Each worker owns its client/cache and the same round-robin payer partition.
-pub fn worker_senders(
-    rpc_url: &Url,
-    ws_url: &Url,
-    payers: &[[u8; 64]],
-    worker: usize,
-    threads: usize,
-) -> Vec<TxSender> {
-    let client = ErClient::new(rpc_url.clone(), ws_url.clone());
-    payers
-        .iter()
-        .skip(worker)
-        .step_by(threads)
-        .map(|bytes| client.sender(Rc::new(payer_from_bytes(bytes))))
-        .collect()
-}
-
-pub fn payer_bytes(payers: &[Keypair]) -> Arc<Vec<[u8; 64]>> {
-    Arc::new(payers.iter().map(Keypair::to_bytes).collect())
-}
-
 impl BaseCtx {
     pub async fn funded_payer(&self, lamports: u64) -> Result<Keypair> {
         let payer = Keypair::new();
@@ -118,23 +94,7 @@ impl BaseCtx {
 
 impl ErCtx {
     pub async fn await_delegated(&self, account: &Pubkey, what: &str) -> Result<()> {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Status {
-            is_delegated: bool,
-        }
-        wait::retry(what, NETWORK_TIMEOUT, async || {
-            let status: Status = self
-                .api()
-                .call(
-                    RpcRequest::Custom { method: "getDelegationStatus" },
-                    &(account.to_string(),),
-                )
-                .await?;
-            ensure!(status.is_delegated);
-            Ok(())
-        })
-        .await
+        self.api().await_delegation(account, true, what).await
     }
 
     pub async fn await_clones(&self, pdas: &[Pubkey], space: usize) -> Result<()> {

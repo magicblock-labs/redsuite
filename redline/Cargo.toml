@@ -7,16 +7,21 @@ authors.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-tracing = { workspace = true }
-tokio = { workspace = true }
-redsuite-core = { workspace = true }
-url = { workspace = true }
-redline-interface = { workspace = true }
-futures-util = { workspace = true }
-instruction = { workspace = true }
-pubkey = { workspace = true }
-keypair = { workspace = true }
-signer = { workspace = true }
-sdk-ids = { workspace = true }
-signature = { workspace = true }
-json = { workspace = true }
+clap.workspace = true
+hash = { workspace = true, features = ["serde"] }
+humantime.workspace = true
+instruction.workspace = true
+json.workspace = true
+keypair.workspace = true
+pubkey = { workspace = true, features = ["serde"] }
+rand.workspace = true
+redsuite-core.workspace = true
+serde.workspace = true
+serde_with.workspace = true
+signature = { workspace = true, features = ["serde"] }
+signer.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+transaction.workspace = true
+url.workspace = true
