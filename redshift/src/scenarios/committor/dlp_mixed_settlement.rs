@@ -40,7 +40,7 @@ impl Scenario for DlpMixedSettlement {
             let instructions = fixture.dlp_instructions(&receipt.base_signatures).await?;
             for discriminator in [
                 dpi::legacy::discriminator::DlpDiscriminator::CommitFinalize.to_vec(),
-                dpi::Instruction::CommitFinalize.to_vec(),
+                dpi::Instruction::CommitInline.to_vec(),
             ] {
                 ensure!(
                     instructions.iter().any(|data| data.starts_with(&discriminator)),

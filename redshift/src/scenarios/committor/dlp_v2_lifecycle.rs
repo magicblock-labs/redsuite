@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use anyhow::{ensure, Context};
 use delegation_program_interface::{
-    self as dpi, CommitFinalizeArgs, CommitPayloadKind, UndelegateArgs,
+    self as dpi, CommitInlineArgs, CommitPayloadKind, UndelegateArgs,
 };
 use keypair::Keypair;
 use pubkey::Pubkey;
@@ -118,7 +118,7 @@ impl PrivateErScenario for DlpV2Lifecycle {
             .lamports;
 
         let commit = self.commit(cell, 1, false).await?;
-        let label = format!("CommitFinalize ({data_len} bytes)");
+        let label = format!("CommitInline ({data_len} bytes)");
         print_dlp_cu(&self.base, &[&label], &[commit]).await?;
         ensure!(
             self.base.account(&cell).await?.context("delegated cell missing")?.lamports
@@ -126,7 +126,7 @@ impl PrivateErScenario for DlpV2Lifecycle {
         );
 
         let commit = self.commit(cell, 2, true).await?;
-        let label = format!("CommitFinalize (undelegation, {data_len} bytes)");
+        let label = format!("CommitInline (undelegation, {data_len} bytes)");
         print_dlp_cu(&self.base, &[&label], &[commit]).await?;
         ensure!(
             self.base
@@ -187,11 +187,11 @@ impl DlpV2Lifecycle {
             .submit_and_confirm_with(
                 &self.payer,
                 &[&self.validator],
-                &[dpi::instruction::commit_finalize(
+                &[dpi::instruction::commit_inline(
                     self.validator.pubkey(),
                     self.cluster,
                     cell,
-                    CommitFinalizeArgs {
+                    CommitInlineArgs {
                         commit_seq,
                         allow_undelegation,
                         payload_kind: CommitPayloadKind::FullData.value(),
