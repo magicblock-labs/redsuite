@@ -8,20 +8,20 @@ use std::{
 };
 
 use anyhow::{ensure, Context};
-use ledger::testkit::{inspect_published, PublishedLedger};
+use ledger::testkit::PublishedLedger;
 use pubkey::Pubkey;
 use redsuite_core::{
     api::transaction_meta,
     programs::{CellHeader, REDLINE},
     redline::{causal, Accounts},
-    topology::{RestartConfig, RestartOutcome},
+    topology::RestartOutcome,
     wait, Api, BaseCtx, ChainCtx, ErCtx, Result, Scenario, TxSender,
 };
 use signature::Signature;
 use tokio::{task::JoinSet, time};
 use tracing::{debug, warn};
 
-use crate::ACCOUNT_SPACE;
+use crate::{scenarios::harness::restart_with_ledger, ACCOUNT_SPACE};
 
 const PREP_PAYER_LAMPORTS: u64 = 4_000_000_000;
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -53,14 +53,6 @@ impl Mode {
 
     fn hard_kill(self) -> bool {
         matches!(self, Mode::Sigkill)
-    }
-
-    fn restart_config(self) -> RestartConfig {
-        RestartConfig {
-            hard_kill: self.hard_kill(),
-            ready_timeout: READY_TIMEOUT,
-            ..Default::default()
-        }
     }
 }
 
@@ -229,32 +221,6 @@ async fn written_id(er: &ErCtx, key: &Pubkey) -> Result<u64> {
     CellHeader::written_id(&account.data).with_context(|| format!("account {key} data too short"))
 }
 
-async fn restart(
-    er: &ErCtx,
-    mode: Mode,
-    records: &[Record],
-) -> Result<(RestartOutcome, PublishedLedger)> {
-    let cut = Rc::new(Cell::new(None));
-    let captured = cut.clone();
-    let signatures = records.iter().map(|record| record.signature).collect();
-    let outcome = er
-        .restart(RestartConfig {
-            before_start: Box::new(move |params| {
-                let path = &params.engine.ledger.directory;
-                let ledger = inspect_published(path, &signatures)
-                    .with_context(|| format!("inspecting stopped ledger at {}", path.display()))?;
-                captured.set(Some(ledger));
-                Ok(())
-            }),
-            ..mode.restart_config()
-        })
-        .await?;
-    Ok((
-        outcome,
-        cut.take().context("restart did not inspect the stopped ledger")?,
-    ))
-}
-
 #[derive(Debug)]
 struct Write {
     id: u64,
@@ -396,7 +362,7 @@ async fn check_recovery(
     Ok(())
 }
 
-fn check_exit(mode: Mode, outcome: &RestartOutcome) -> Result<()> {
+fn check_exit(mode: Mode, outcome: &RestartOutcome<PublishedLedger>) -> Result<()> {
     match mode {
         Mode::Graceful => {
             ensure!(!outcome.needed_sigkill);
@@ -436,11 +402,17 @@ async fn run_mode(base: &BaseCtx, er: &ErCtx, mode: Mode, phase: &mut Phase) -> 
 
     *phase = Phase::start("first restart");
     let mut records = lanes.interrupt().finish().await?;
-    let (first, cut) = restart(er, mode, &records).await?;
+    let first = restart_with_ledger(
+        er,
+        mode.hard_kill(),
+        READY_TIMEOUT,
+        records.iter().map(|record| record.signature),
+    )
+    .await?;
     check_exit(mode, &first)?;
 
     *phase = Phase::start("verify first recovery");
-    check_recovery(er, &pool, &initial, mode, &mut records, cut).await?;
+    check_recovery(er, &pool, &initial, mode, &mut records, first.before_start).await?;
     debug!(
         case = mode.label(),
         slot_before = first.slot_before,
@@ -465,10 +437,16 @@ async fn run_mode(base: &BaseCtx, er: &ErCtx, mode: Mode, phase: &mut Phase) -> 
     records.extend(resumed.finish().await?);
 
     *phase = Phase::start("second restart");
-    let (second, cut) = restart(er, mode, &records).await?;
+    let second = restart_with_ledger(
+        er,
+        mode.hard_kill(),
+        READY_TIMEOUT,
+        records.iter().map(|record| record.signature),
+    )
+    .await?;
     check_exit(mode, &second)?;
     *phase = Phase::start("verify second recovery");
-    check_recovery(er, &pool, &initial, mode, &mut records, cut).await
+    check_recovery(er, &pool, &initial, mode, &mut records, second.before_start).await
 }
 
 /// Checks shutdown outcomes, recovered state, and resumed progress in graceful and SIGKILL modes.

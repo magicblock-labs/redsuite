@@ -33,7 +33,7 @@ use crate::{
 };
 
 #[derive(Debug, Clone)]
-pub struct RestartOutcome {
+pub struct RestartOutcome<T = ()> {
     // a graceful SIGTERM stop had to escalate to SIGKILL (it hung)
     pub needed_sigkill: bool,
     // clean SIGTERM shutdown is Some(0)
@@ -41,6 +41,8 @@ pub struct RestartOutcome {
     pub exit_signal: Option<i32>,
     pub slot_before: Option<u64>,
     pub slot_after: Option<u64>,
+    /// Result of the callback run on the stopped validator.
+    pub before_start: T,
 }
 
 pub struct PrivateEr {
@@ -193,7 +195,7 @@ impl PrivateEr {
 
     /// Stops and relaunches the ER on the same storage, identity and ports.
     /// A failed snapshot wait or unclean graceful stop aborts the restart.
-    pub async fn restart(&mut self, config: RestartConfig) -> Result<RestartOutcome> {
+    pub async fn restart<T>(&mut self, config: RestartConfig<T>) -> Result<RestartOutcome<T>> {
         let api = self.rpc_api();
         let hard_kill = config.hard_kill;
         let slot_before = match self.prepare_shutdown(hard_kill).await? {
@@ -201,7 +203,7 @@ impl PrivateEr {
             None => api.get_slot().await.ok(),
         };
         let (exit_status, needed_sigkill) = self.stop_process(hard_kill).await?;
-        self.start(config).await?;
+        let before_start = self.start(config).await?;
         let slot_after = api.get_slot().await.ok();
 
         Ok(RestartOutcome {
@@ -210,15 +212,16 @@ impl PrivateEr {
             exit_signal: exit_status.signal(),
             slot_before,
             slot_after,
+            before_start,
         })
     }
 
-    pub(super) async fn start(&mut self, config: RestartConfig) -> Result<()> {
+    pub(super) async fn start<T>(&mut self, config: RestartConfig<T>) -> Result<T> {
         ensure!(
             !self.proc.has_child(),
             "private ER must be stopped before starting"
         );
-        (config.before_start)(&mut self.plan.params)?;
+        let before_start = (config.before_start)(&mut self.plan.params)?;
         ensure!(
             self.proc.storage()?.matches(&self.plan.params.engine),
             "restart settings cannot change managed storage paths"
@@ -237,7 +240,7 @@ impl PrivateEr {
         .map_err(|error| self.ports.failure(error))?;
         self.ctx.pid = self.proc.pid();
         self.ctx.reset_blockhash();
-        Ok(())
+        Ok(before_start)
     }
 
     /// Checks for a slot away from snapshot boundaries, terminating on failure.

@@ -31,7 +31,7 @@ dependencies = [
 [[package]]
 name = "agave-transaction-view"
 version = "10.1.0"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=eeb44f9e7596461a38a79b9d471cabe2b93595af#eeb44f9e7596461a38a79b9d471cabe2b93595af"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.30.1#1262cd8f904b3cc70f15a6f87a30215b4f8c4f4d"
 dependencies = [
  "ahash 0.8.17",
  "solana-hash 4.7.0",
@@ -2620,8 +2620,8 @@ dependencies = [
 
 [[package]]
 name = "magicblock-accountsdb"
-version = "0.30.0"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=eeb44f9e7596461a38a79b9d471cabe2b93595af#eeb44f9e7596461a38a79b9d471cabe2b93595af"
+version = "0.30.1"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.30.1#1262cd8f904b3cc70f15a6f87a30215b4f8c4f4d"
 dependencies = [
  "ahash 0.8.17",
  "bytemuck",
@@ -2645,7 +2645,7 @@ dependencies = [
 [[package]]
 name = "magicblock-committor-interface"
 version = "2.1.3"
-source = "git+https://github.com/magicblock-labs/magicblock-validator.git?rev=53f937cd6fd32c51bc17284821239afe56f0afba#53f937cd6fd32c51bc17284821239afe56f0afba"
+source = "git+https://github.com/magicblock-labs/magicblock-validator.git?rev=0950b7c32ed8540d504fbfd0971269107a6c9f69#0950b7c32ed8540d504fbfd0971269107a6c9f69"
 dependencies = [
  "borsh 1.8.1",
  "paste",
@@ -2660,7 +2660,7 @@ dependencies = [
 [[package]]
 name = "magicblock-config"
 version = "2.1.3"
-source = "git+https://github.com/magicblock-labs/magicblock-validator.git?rev=53f937cd6fd32c51bc17284821239afe56f0afba#53f937cd6fd32c51bc17284821239afe56f0afba"
+source = "git+https://github.com/magicblock-labs/magicblock-validator.git?rev=0950b7c32ed8540d504fbfd0971269107a6c9f69#0950b7c32ed8540d504fbfd0971269107a6c9f69"
 dependencies = [
  "clap",
  "derive_more",
@@ -2742,8 +2742,8 @@ dependencies = [
 
 [[package]]
 name = "magicblock-engine-nucleus"
-version = "0.30.0"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=eeb44f9e7596461a38a79b9d471cabe2b93595af#eeb44f9e7596461a38a79b9d471cabe2b93595af"
+version = "0.30.1"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.30.1#1262cd8f904b3cc70f15a6f87a30215b4f8c4f4d"
 dependencies = [
  "derive_more",
  "prometheus",
@@ -2762,8 +2762,8 @@ dependencies = [
 
 [[package]]
 name = "magicblock-ledger"
-version = "0.30.0"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=eeb44f9e7596461a38a79b9d471cabe2b93595af#eeb44f9e7596461a38a79b9d471cabe2b93595af"
+version = "0.30.1"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.30.1#1262cd8f904b3cc70f15a6f87a30215b4f8c4f4d"
 dependencies = [
  "agave-transaction-view",
  "bitcode",
@@ -2789,7 +2789,7 @@ dependencies = [
 [[package]]
 name = "magicblock-magic-program-api"
 version = "2.0.0"
-source = "git+https://github.com/magicblock-labs/magicblock-validator.git?rev=53f937cd6fd32c51bc17284821239afe56f0afba#53f937cd6fd32c51bc17284821239afe56f0afba"
+source = "git+https://github.com/magicblock-labs/magicblock-validator.git?rev=0950b7c32ed8540d504fbfd0971269107a6c9f69#0950b7c32ed8540d504fbfd0971269107a6c9f69"
 dependencies = [
  "const-crypto",
  "serde",
@@ -4689,7 +4689,7 @@ dependencies = [
 [[package]]
 name = "solana-account"
 version = "5.1.1"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=eeb44f9e7596461a38a79b9d471cabe2b93595af#eeb44f9e7596461a38a79b9d471cabe2b93595af"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.30.1#1262cd8f904b3cc70f15a6f87a30215b4f8c4f4d"
 dependencies = [
  "bitflags 2.13.2",
  "serde",
@@ -5711,7 +5711,7 @@ dependencies = [
 [[package]]
 name = "solana-program-runtime"
 version = "4.5.0"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=eeb44f9e7596461a38a79b9d471cabe2b93595af#eeb44f9e7596461a38a79b9d471cabe2b93595af"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.30.1#1262cd8f904b3cc70f15a6f87a30215b4f8c4f4d"
 dependencies = [
  "base64 0.23.1",
  "cfg-if",
@@ -6454,7 +6454,7 @@ dependencies = [
 [[package]]
 name = "solana-transaction-context"
 version = "4.5.0"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=eeb44f9e7596461a38a79b9d471cabe2b93595af#eeb44f9e7596461a38a79b9d471cabe2b93595af"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.30.1#1262cd8f904b3cc70f15a6f87a30215b4f8c4f4d"
 dependencies = [
  "solana-account 5.1.1",
  "solana-instruction-error 3.1.0",
@@ -7350,8 +7350,8 @@ dependencies = [
 
 [[package]]
 name = "v42-calculator-interface"
-version = "0.30.0"
-source = "git+https://github.com/magicblock-labs/magicblock-engine.git?rev=eeb44f9e7596461a38a79b9d471cabe2b93595af#eeb44f9e7596461a38a79b9d471cabe2b93595af"
+version = "0.30.1"
+source = "git+https://github.com/magicblock-labs/magicblock-engine.git?tag=0.30.1#1262cd8f904b3cc70f15a6f87a30215b4f8c4f4d"
 dependencies = [
  "solana-instruction 4.0.0",
  "solana-pubkey 4.4.0",

@@ -29,7 +29,7 @@ redshift = { workspace = true }
 magicblock-config = { workspace = true }
 dlp-api = { workspace = true }
 borsh = "1.6"
-committor-interface = { package = "magicblock-committor-interface", git = "https://github.com/magicblock-labs/magicblock-validator.git", rev = "53f937cd6fd32c51bc17284821239afe56f0afba" }
+committor-interface = { package = "magicblock-committor-interface", git = "https://github.com/magicblock-labs/magicblock-validator.git", rev = "0950b7c32ed8540d504fbfd0971269107a6c9f69" }
 redshift-interface = { workspace = true }
 redhat-interface = { workspace = true }
 instruction = { workspace = true }

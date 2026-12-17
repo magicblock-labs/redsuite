@@ -1,26 +1,32 @@
-use std::{rc::Rc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
 
 use anyhow::{ensure, Context};
 use keypair::Keypair;
+use ledger::testkit::PublishedLedger;
 use pubkey::Pubkey;
 
 use redsuite_core::{
     api::transaction_meta,
     programs::{CellHeader, REDSHIFT},
-    rpc_types::response::TransactionError,
-    topology::RestartConfig,
-    transaction_types::EncodedConfirmedTransactionWithStatusMeta as TransactionInfo,
+    signed::Signed,
+    transaction_types::{
+        EncodedConfirmedTransactionWithStatusMeta as TransactionInfo, UiTransactionError,
+    },
     wait, BaseCtx, ChainCtx, ErCtx, Result, Scenario,
 };
 use signature::Signature;
 use signer::Signer;
-use solana_instruction_error::InstructionError;
-use transaction::Transaction;
 
-use crate::PAYER_LAMPORTS;
+use crate::{scenarios::harness::restart_with_ledger, PAYER_LAMPORTS};
 
 const ROUNDS: usize = 2;
 const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(120);
+type Receipt = (Signature, TransactionInfo);
 
 /// Fee-aware state oracle: failed transactions charge fees without applying cell updates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,20 +37,14 @@ struct State {
 }
 
 impl State {
-    fn apply(&mut self, record: &Record, evidence: &TransactionInfo) -> Result<()> {
-        let evidence = transaction_meta(evidence)?;
+    fn apply(&mut self, write: &Write) -> Result<()> {
         self.payer_lamports =
-            self.payer_lamports.checked_sub(evidence.fee).context("fee payer exhausted")?;
-        if !Record::fails(record.id) {
-            self.cell.value += u64::from(record.id);
+            self.payer_lamports.checked_sub(write.fee).context("fee payer exhausted")?;
+        if write.error.is_none() {
+            self.cell.value += u64::from(write.id);
             self.cell.revision += 1;
         }
         Ok(())
-    }
-
-    async fn read(er: &ErCtx, keys: &[Pubkey; 2]) -> Result<State> {
-        let accounts = er.accounts(keys).await?;
-        Self::decode(&accounts)
     }
 
     fn decode(accounts: &[Option<account::Account>]) -> Result<State> {
@@ -58,82 +58,147 @@ impl State {
     }
 }
 
-/// Submission identity with optional pre-crash evidence that must remain byte-for-byte stable.
-#[derive(Debug)]
-struct Record {
+struct Write {
     id: u8,
     signature: Signature,
-    evidence: Option<TransactionInfo>,
+    fee: u64,
+    error: Option<UiTransactionError>,
 }
 
-impl Record {
-    fn fails(id: u8) -> bool {
-        id.is_multiple_of(2)
-    }
-
-    /// Checks the planned execution outcome, fee-only balance movement, and any prior evidence.
+impl Write {
     fn check(&self, evidence: &TransactionInfo) -> Result<()> {
         let meta = transaction_meta(evidence)?;
-        let error = Self::fails(self.id)
-            .then(|| TransactionError::InstructionError(1, InstructionError::Custom(0)).into());
-        ensure!(meta.err == error);
-        let mut balances = meta.pre_balances.clone();
-        let payer = balances.first_mut().context("missing payer balance")?;
-        *payer = payer.checked_sub(meta.fee).context("fee exceeds balance")?;
-        ensure!(meta.post_balances == balances);
-        if let Some(before) = &self.evidence {
-            ensure!(evidence == before);
-        }
+        ensure!(
+            meta.err == self.error && meta.fee == self.fee,
+            "write {} ({}): expected error {:?} and fee {}, got {:?} and {}",
+            self.id,
+            self.signature,
+            self.error,
+            self.fee,
+            meta.err,
+            meta.fee
+        );
+        let (payer_before, accounts_before) =
+            meta.pre_balances.split_first().context("missing pre-execution payer balance")?;
+        let (payer_after, accounts_after) = meta
+            .post_balances
+            .split_first()
+            .context("missing post-execution payer balance")?;
+        ensure!(
+            payer_before.checked_sub(self.fee) == Some(*payer_after)
+                && accounts_before == accounts_after,
+            "unexpected balance changes in receipt {}",
+            self.signature
+        );
         Ok(())
     }
 }
 
-/// Alternating successful/failed updates whose recovered subset reconstructs expected state.
 struct Workload {
     payer: Keypair,
     owner: Pubkey,
     keys: [Pubkey; 2],
     next_id: u8,
-    expected: State,
 }
 
 impl Workload {
-    async fn check(&self, er: &ErCtx) -> Result<()> {
-        ensure!(State::read(er, &self.keys).await? == self.expected);
+    async fn check(&self, er: &ErCtx, expected: &State) -> Result<()> {
+        let [payer, cell] = self.keys;
+        let actual = State::decode(&er.accounts(&self.keys).await?)?;
+        ensure!(
+            &actual == expected,
+            "checkpoint state mismatch for payer {payer} and cell {cell}: expected {expected:?}, got {actual:?}"
+        );
         Ok(())
     }
 
-    /// Optionally captures confirmed evidence; unconfirmed submissions
-    /// remain candidates for recovery.
-    async fn submit(&mut self, er: &ErCtx, confirm: bool) -> Result<Record> {
+    async fn submit(&mut self, er: &ErCtx) -> Result<Write> {
         self.next_id = self.next_id.checked_add(1).context("transaction ids exhausted")?;
         let id = self.next_id;
-        let mut instructions =
-            vec![REDSHIFT.batch().add(&[REDSHIFT.primary(self.owner)], i64::from(id)).build()];
-        if Record::fails(id) {
-            instructions
-                .push(REDSHIFT.batch().writable(&[REDSHIFT.primary(self.owner)]).fail(0).build());
-        }
-        let tx = Transaction::new_signed_with_payer(
-            &instructions,
-            Some(&self.payer.pubkey()),
-            &[&self.payer],
-            er.api().get_latest_blockhash().await?,
-        );
-        let mut record = Record {
+        let tx = Signed::new(er, &self.payer, self.owner, id, id.is_multiple_of(2), None).await?;
+        tx.send(er).await??;
+        Ok(Write {
             id,
-            signature: tx.signatures[0],
-            evidence: None,
-        };
-        er.api().send_transaction(&tx).await?;
-        if confirm {
-            let evidence = er.api().await_transaction(&record.signature).await?;
-            record.check(&evidence)?;
-            self.expected.apply(&record, &evidence)?;
-            self.check(er).await?;
-            record.evidence = Some(evidence);
+            signature: tx.signature,
+            fee: tx.fee,
+            error: tx.error,
+        })
+    }
+
+    async fn confirm(
+        &self,
+        er: &ErCtx,
+        write: &Write,
+        expected: &mut State,
+    ) -> Result<TransactionInfo> {
+        let receipt = er.api().await_transaction(&write.signature).await?;
+        write.check(&receipt)?;
+        expected.apply(write)?;
+        self.check(er, expected).await?;
+        Ok(receipt)
+    }
+
+    async fn protect_writes(
+        &mut self,
+        er: &ErCtx,
+        count: usize,
+        expected: &mut State,
+        protected: &mut Vec<Receipt>,
+    ) -> Result<()> {
+        for _ in 0..count {
+            let write = self.submit(er).await?;
+            let receipt = self.confirm(er, &write, expected).await?;
+            protected.push((write.signature, receipt));
         }
-        Ok(record)
+        Ok(())
+    }
+
+    async fn recover_tail(
+        &self,
+        er: &ErCtx,
+        mut tail: HashMap<Signature, (Write, Option<TransactionInfo>)>,
+        cut: &PublishedLedger,
+        expected: &mut State,
+        protected: &mut Vec<Receipt>,
+    ) -> Result<()> {
+        for entry in &cut.transactions {
+            let signature = entry.signature;
+            let (write, before) = tail
+                .remove(&signature)
+                .with_context(|| format!("duplicate published write {signature}"))?;
+            let receipt = er.api().get_transaction(&signature).await?;
+            ensure!(
+                entry.superblock == cut.head || (entry.result.is_some() && receipt.is_some()),
+                "incomplete history for sealed write {signature}"
+            );
+            if let Some(result) = &entry.result {
+                let error = result.as_ref().err().cloned().map(UiTransactionError::from);
+                ensure!(
+                    error == write.error,
+                    "write {signature}: published error {error:?}, expected {:?}",
+                    write.error
+                );
+            }
+
+            // Replay includes published inputs even if their execution headers are missing.
+            expected.apply(&write)?;
+            if let Some(receipt) = receipt {
+                write
+                    .check(&receipt)
+                    .with_context(|| format!("crash-tail receipt for {signature}"))?;
+                ensure!(
+                    before.as_ref().is_none_or(|before| before == &receipt),
+                    "receipt changed for write {signature}"
+                );
+                protected.push((signature, receipt));
+            }
+        }
+        self.check(er, expected).await.with_context(|| {
+            format!(
+                "published crash tail at head {}: {:?}",
+                cut.head, cut.transactions
+            )
+        })
     }
 }
 
@@ -142,8 +207,9 @@ impl Workload {
 /// reconstructed from retained transactions rather than assumed to survive in full.
 pub struct CheckpointRecovery {
     er: ErCtx,
-    storage_dir: std::path::PathBuf,
+    storage_dir: PathBuf,
     workload: Workload,
+    initial: State,
 }
 
 impl Scenario for CheckpointRecovery {
@@ -154,65 +220,69 @@ impl Scenario for CheckpointRecovery {
         base.submit_and_confirm(&owner, &setup).await?;
         let payer = base.delegated_payer(&owner, er.identity(), PAYER_LAMPORTS).await?;
         let keys = [payer.pubkey(), cell];
-        let expected = er.api().await_accounts(&keys, "accounts cloned", State::decode).await?;
-        ensure!((expected.cell.value, expected.cell.revision) == (0, 0));
+        let initial = er.api().await_accounts(&keys, "accounts cloned", State::decode).await?;
+        ensure!((initial.cell.value, initial.cell.revision) == (0, 0));
         let workload = Workload {
             payer,
             owner: owner.pubkey(),
             keys,
             next_id: 0,
-            expected,
         };
-        Ok(Self { er, storage_dir, workload })
+        Ok(Self {
+            er,
+            storage_dir,
+            workload,
+            initial,
+        })
     }
 
     /// Separates archived evidence from the crash tail, then resumes writes after recovery.
-    async fn run(mut self) -> Result<()> {
+    async fn run(self) -> Result<()> {
+        let Self {
+            er,
+            storage_dir,
+            mut workload,
+            initial: mut expected,
+        } = self;
         let mut protected = Vec::new();
         let mut previous_boundary = 0;
 
         for _ in 0..ROUNDS {
-            let er = &self.er;
-            for _ in 0..8 {
-                protected.push(self.workload.submit(er, true).await?);
-            }
-            let boundary = self.checkpoint().await?;
+            workload.protect_writes(&er, 8, &mut expected, &mut protected).await?;
+            let boundary = Self::checkpoint(&er, &storage_dir).await?;
             ensure!(boundary > previous_boundary);
             previous_boundary = boundary;
-            self.verify(&protected).await?;
-            self.workload.check(er).await?;
-            let baseline = self.workload.expected.clone();
+            Self::verify(&er, &protected).await?;
+            workload.check(&er, &expected).await?;
 
-            let mut tail = Vec::new();
+            let mut live = expected.clone();
+            let mut tail = HashMap::new();
             for index in 0..16 {
-                tail.push(self.workload.submit(er, index < 4).await?);
+                let write = workload.submit(&er).await?;
+                let receipt = if index < 4 {
+                    Some(workload.confirm(&er, &write, &mut live).await?)
+                } else {
+                    None
+                };
+                tail.insert(write.signature, (write, receipt));
             }
-            let timing = self
-                .er
-                .restart(RestartConfig {
-                    hard_kill: true,
-                    ready_timeout: CHECKPOINT_TIMEOUT,
-                    ..Default::default()
-                })
-                .await?;
+            let timing =
+                restart_with_ledger(&er, true, CHECKPOINT_TIMEOUT, tail.keys().copied()).await?;
             ensure!(timing.exit_signal == Some(9));
-            let er = &self.er;
-            self.verify(&protected).await?;
-            // Rebuild from the checkpoint boundary; only retained tail records contribute effects.
-            self.workload.expected = baseline;
-            for mut record in tail {
-                let found = er.api().get_transaction(&record.signature).await?;
-                if let Some(evidence) = found {
-                    record.check(&evidence)?;
-                    self.workload.expected.apply(&record, &evidence)?;
-                    record.evidence = Some(evidence);
-                    protected.push(record);
-                }
-            }
-            self.workload.check(er).await?;
-            for _ in 0..2 {
-                protected.push(self.workload.submit(er, true).await?);
-            }
+            Self::verify(&er, &protected).await.with_context(|| {
+                format!("checkpoint {boundary}: verify protected history after crash")
+            })?;
+            workload
+                .recover_tail(
+                    &er,
+                    tail,
+                    &timing.before_start,
+                    &mut expected,
+                    &mut protected,
+                )
+                .await
+                .with_context(|| format!("checkpoint {boundary}: verify crash recovery"))?;
+            workload.protect_writes(&er, 2, &mut expected, &mut protected).await?;
         }
 
         Ok(())
@@ -220,9 +290,8 @@ impl Scenario for CheckpointRecovery {
 }
 
 impl CheckpointRecovery {
-    async fn head(&self) -> Result<u64> {
-        Ok(self
-            .er
+    async fn head(er: &ErCtx) -> Result<u64> {
+        Ok(er
             .scrape_metrics()
             .await?
             .get("engine_ledger_active_superblock_id")
@@ -230,17 +299,16 @@ impl CheckpointRecovery {
     }
 
     /// Waits for a sealed boundary and a nonempty accounts archive, not just a metric increment.
-    async fn checkpoint(&self) -> Result<u64> {
-        let sealed = self.head().await?;
-        let archive = self
-            .storage_dir
+    async fn checkpoint(er: &ErCtx, storage_dir: &Path) -> Result<u64> {
+        let sealed = Self::head(er).await?;
+        let archive = storage_dir
             .join(format!("superblock-{:09}", sealed + 1))
             .join("accountsdb.tar.zst");
         wait::retry(
             &format!("checkpoint {sealed} archived at {}", archive.display()),
             CHECKPOINT_TIMEOUT,
             async || {
-                ensure!(self.head().await? > sealed);
+                ensure!(Self::head(er).await? > sealed);
                 let metadata = archive.metadata()?;
                 ensure!(metadata.is_file() && metadata.len() > 0);
                 Ok(())
@@ -251,9 +319,12 @@ impl CheckpointRecovery {
     }
 
     /// Requires previously protected transaction evidence to remain unchanged across recovery.
-    async fn verify(&self, protected: &[Record]) -> Result<()> {
-        for record in protected {
-            ensure!(self.er.api().get_transaction(&record.signature).await? == record.evidence);
+    async fn verify(er: &ErCtx, protected: &[Receipt]) -> Result<()> {
+        for (signature, receipt) in protected {
+            ensure!(
+                er.api().get_transaction(signature).await?.as_ref() == Some(receipt),
+                "protected receipt changed for write {signature}"
+            );
         }
         Ok(())
     }

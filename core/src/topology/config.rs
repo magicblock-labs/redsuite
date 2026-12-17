@@ -603,12 +603,12 @@ impl BaseEndpoints {
     }
 }
 
-pub struct RestartConfig {
+pub struct RestartConfig<T = ()> {
     // SIGKILL instead of SIGTERM — no graceful drain (crash-recovery path).
     pub hard_kill: bool,
     pub ready_timeout: Duration,
     /// Runs on owned storage/configuration after the old process has stopped.
-    pub before_start: Settings<Result<()>>,
+    pub before_start: Settings<Result<T>>,
 }
 
 impl Default for RestartConfig {
