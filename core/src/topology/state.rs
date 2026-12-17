@@ -28,6 +28,8 @@ pub struct StackState {
     pub base_bin: String,
     pub er_identity_pool: Vec<Vec<u8>>,
     pub clone_url: Url,
+    #[serde(default)]
+    pub espl_digest: Option<String>,
     pub base_programs: Vec<String>,
 }
 
