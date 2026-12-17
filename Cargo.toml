@@ -37,7 +37,7 @@ redline-program = { path = "programs/redline/program" }
 redshift-interface = { path = "programs/redshift/interface" }
 redshift-program = { path = "programs/redshift/program" }
 upgrade-probe = { path = "programs/upgrade/program" }
-system-interface = { package = "solana-system-interface", version = "3.2", features = ["bincode"] }
+system-interface = { package = "solana-system-interface", version = "3.3.0", features = ["bincode"] }
 redhat-interface = { path = "programs/redhat/interface" }
 redhat-program = { path = "programs/redhat/program" }
 
@@ -55,44 +55,47 @@ serde_with = { version = "3", default-features = false, features = ["macros"] }
 thiserror = "2"
 derive_more = { version = "2", default-features = false, features = ["display"] }
 toml = "0.8"
-magicblock-config = { git = "https://github.com/magicblock-labs/magicblock-validator.git", rev = "e53b5280d956892eadf6b594e7f2ee2c23bb6e5d" }
+magicblock-config = { git = "https://github.com/magicblock-labs/magicblock-validator.git", rev = "53f937cd6fd32c51bc17284821239afe56f0afba" }
 json = { package = "sonic-rs", version = "0.5" }
 rand = "0.8"
 base64 = "0.22"
 bytes = "1"
 bincode = "1.3"
-wincode = { version = "0.5", features = ["derive"] }
+wincode = { version = "0.6.3", features = ["derive"] }
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
-yellowstone-grpc-proto = { git = "https://github.com/rpcpool/yellowstone-grpc.git", rev = "d5290797c2f9bba070de12b27d9c6c38762f3690", default-features = false, features = ["tonic"] }
+yellowstone-grpc-proto = { git = "https://github.com/rpcpool/yellowstone-grpc.git", rev = "44272796e8475eefa5994e67ca19ddb0012d47f2", default-features = false, features = ["tonic"] }
 sha2 = "0.10"
-# Same dep shape as the validator's test-integration workspace (the proven pair
-# against the vendored base-programs/dlp.so — see MANIFEST.toml).
-sdk = { package = "ephemeral-rollups-sdk", version = "0.16.2", default-features = false, features = ["modular-sdk"] }
+sdk = { package = "ephemeral-rollups-sdk", version = "0.20.1", default-features = false, features = ["modular-sdk"] }
 
-pubkey = { package = "solana-pubkey", version = "4.2", features = ["serde", "wincode"] }
-hash = { package = "solana-hash", version = "4.3", features = ["serde", "std", "decode", "copy", "atomic", "sanitize"] }
-transaction = { package = "solana-transaction", version = "4.1", features = ["serde", "wincode"] }
-message = { package = "solana-message", version = "4.1", features = ["serde"] }
-keypair = { package = "solana-keypair", version = "3.1" }
-signature = { package = "solana-signature", version = "3.4" }
-instruction = { package = "solana-instruction", version = "3.4", features = ["serde", "wincode"] }
-account = { package = "solana-account", version = "4.3" }
-signer = { package = "solana-signer", version = "3" }
-sdk-ids = { package = "solana-sdk-ids", version = "3" }
-solana-program-error = "3"
-dlp-api = { package = "magicblock-delegation-program-api", version = "4.0.0", default-features = false }
-magic-api = { package = "magicblock-magic-program-api", git = "https://github.com/magicblock-labs/magicblock-validator.git", rev = "d911a611966fa9ec5b8287c3f6bf48aa8810cdb9", default-features = false }
-solana-rpc-client-types = { version = "4.2.2", features = ["agave-unstable-api"] }
-solana-account-decoder-client-types = { version = "4.2.2", features = ["agave-unstable-api"] }
-solana-transaction-status-client-types = { version = "4.2.2", features = ["agave-unstable-api"] }
-solana-commitment-config = "3.1"
-solana-transaction-error = "3.3"
-solana-instruction-error = "2.3"
+pubkey = { package = "solana-pubkey", version = "4.4.0", features = ["serde", "wincode"] }
+hash = { package = "solana-hash", version = "4.7.0", features = ["serde", "std", "decode", "copy", "atomic", "sanitize"] }
+transaction = { package = "solana-transaction", version = "6.0.0", features = ["serde", "wincode"] }
+message = { package = "solana-message", version = "6.0.0", features = ["serde"] }
+keypair = { package = "solana-keypair", version = "4.0.1" }
+signature = { package = "solana-signature", version = "3.6.0" }
+instruction = { package = "solana-instruction", version = "4.0.0", features = ["serde", "wincode"] }
+account = { package = "solana-account", version = "=5.1.1", features = ["serde"] }
+signer = { package = "solana-signer", version = "4.0.0" }
+sdk-ids = { package = "solana-sdk-ids", version = "3.1.0" }
+solana-program-error = "3.0.1"
+dlp-api = { package = "magicblock-delegation-program-api", version = "4.0.1", default-features = false }
+magic-api = { package = "magicblock-magic-program-api", git = "https://github.com/magicblock-labs/magicblock-validator.git", rev = "53f937cd6fd32c51bc17284821239afe56f0afba", default-features = false }
+solana-rpc-client-types = { version = "=4.5.0", features = ["agave-unstable-api"] }
+solana-account-decoder-client-types = { version = "=4.5.0", features = ["agave-unstable-api"] }
+solana-transaction-status-client-types = { version = "=4.5.0", features = ["agave-unstable-api"] }
+solana-commitment-config = "3.1.1"
+solana-transaction-error = "4.1.0"
+solana-instruction-error = "3.1.0"
 serde_json = "1"
 jsonrpc-core = "18"
 
-solana-program = "3.0"
+solana-program = "=5.1.0"
 
 [patch.crates-io]
 # The Engine ledger decoder uses the fork's MagicBlock transaction size limit.
-agave-transaction-view = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "0fb9379f3c86905f802e0630a04cc1516e0038e9" }
+agave-transaction-view = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "eeb44f9e7596461a38a79b9d471cabe2b93595af" }
+solana-account = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "eeb44f9e7596461a38a79b9d471cabe2b93595af" }
+solana-program-runtime = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "eeb44f9e7596461a38a79b9d471cabe2b93595af" }
+solana-transaction-context = { git = "https://github.com/magicblock-labs/magicblock-engine.git", rev = "eeb44f9e7596461a38a79b9d471cabe2b93595af" }
+# Use the same Magic Program API for the rollups SDK and direct callers.
+magicblock-magic-program-api = { git = "https://github.com/magicblock-labs/magicblock-validator.git", rev = "53f937cd6fd32c51bc17284821239afe56f0afba" }

@@ -124,6 +124,13 @@ runs:
           runtime) test "$GITHUB_REF_NAME" = "$RUNTIME_TAG" ;;
         esac
 
+    - name: Install dependencies for native Agave builds
+      if: steps.archives.outputs.cache-hit != 'true' && inputs.component == 'runtime' && runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install llvm protobuf
+        echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+
     - name: Build release archives
       if: steps.archives.outputs.cache-hit != 'true'
       shell: bash

@@ -10,6 +10,7 @@ pub struct Runtime {
 pub struct Agave {
     pub version: String,
     pub revision: String,
+    pub sbf_version: String,
 }
 
 #[derive(Deserialize, Serialize)]

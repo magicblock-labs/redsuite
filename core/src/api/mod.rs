@@ -343,7 +343,10 @@ impl Api {
     ) -> Result<Vec<Option<TransactionStatus>>> {
         self.signature_statuses(
             signatures,
-            Some(RpcSignatureStatusConfig { search_transaction_history: true }),
+            Some(RpcSignatureStatusConfig {
+                search_transaction_history: true,
+                ..RpcSignatureStatusConfig::default()
+            }),
         )
         .await
     }
@@ -371,6 +374,7 @@ impl Api {
             encoding: Some(UiTransactionEncoding::Base64),
             commitment: Some(CommitmentConfig::confirmed()),
             max_supported_transaction_version: Some(1),
+            min_context_slot: None,
         };
         self.call(RpcRequest::GetTransaction, &(sig.to_string(), config)).await
     }

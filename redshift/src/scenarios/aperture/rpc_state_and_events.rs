@@ -444,6 +444,7 @@ impl RpcStateAndEvents {
             encoding: Some(UiTransactionEncoding::Base64),
             commitment: Some(confirmed()),
             max_supported_transaction_version: Some(0),
+            min_context_slot: None,
         };
         for (write, slot) in writes.iter().zip(slots) {
             let transaction: EncodedConfirmedTransactionWithStatusMeta = client
