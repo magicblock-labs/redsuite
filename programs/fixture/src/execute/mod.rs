@@ -81,6 +81,38 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
         Instruction::HandleResult => settlement::handle_result(accounts, remaining),
         Instruction::DelegateV2 { indices } => delegate_v2(program_id, accounts, &indices),
         Instruction::PrepareDelegateV2 { id } => prepare_delegate_v2(program_id, accounts, id),
+        Instruction::InvokeInlineCommit { start, end } => {
+            let [source, dlp, commit_accounts @ ..] = accounts else {
+                return Err(ProgramError::NotEnoughAccountKeys);
+            };
+            if dlp.key != &dpi::ID {
+                return Err(ProgramError::IncorrectProgramId);
+            }
+            let data = source
+                .try_borrow_data()?
+                .get(start as usize..end as usize)
+                .ok_or(ProgramError::InvalidInstructionData)?
+                .to_vec();
+            if !matches!(
+                data.first().and_then(|tag| dpi::Instruction::try_from(*tag).ok()),
+                Some(dpi::Instruction::CommitInline | dpi::Instruction::CommitManyInline)
+            ) {
+                return Err(ProgramError::InvalidInstructionData);
+            }
+            let instruction = SolanaInstruction {
+                program_id: dpi::ID,
+                accounts: commit_accounts
+                    .iter()
+                    .map(|account| instruction::AccountMeta {
+                        pubkey: *account.key,
+                        is_signer: account.is_signer,
+                        is_writable: account.is_writable,
+                    })
+                    .collect(),
+                data,
+            };
+            invoke(&instruction, &accounts[1..])
+        }
     }
 }
 
