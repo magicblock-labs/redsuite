@@ -138,7 +138,8 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
                 == base_lamports
         );
 
-        let signatures = self.commit(cell, 2, true).await?;
+        let final_commit_seq = 2;
+        let signatures = self.commit(cell, final_commit_seq, true).await?;
         let write_label = format!("WriteBuffer (undelegation, {data_len} bytes)");
         let commit_label = format!("CommitStaged (undelegation, {data_len} bytes)");
         print_dlp_cu(&self.base, &[&write_label, &commit_label], &signatures).await?;
@@ -192,6 +193,7 @@ impl PrivateErScenario for DlpV2BufferedLifecycle {
                     self.validator.pubkey(),
                     cell.to_bytes(),
                     self.payer.pubkey(),
+                    u64::from(final_commit_seq),
                 )?],
             )
             .await?;
