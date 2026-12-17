@@ -1,3 +1,5 @@
+mod runtime_archive;
+
 use crate::{root, run, runtime};
 use anyhow::{ensure, Context, Result};
 use clap::Subcommand;
@@ -5,7 +7,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    env, fs,
+    fs,
     io::Read,
     path::{Path, PathBuf},
     process::Command,
@@ -37,16 +39,6 @@ fn output(c: &mut Command) -> Result<String> {
 fn revision(source: &Path) -> Result<String> {
     output(Command::new("git").arg("-C").arg(source).args(["rev-parse", "HEAD"]))
 }
-fn clone_release(repo: &str, tag: &str, rev: &str, source: &Path) -> Result<()> {
-    run(Command::new("git")
-        .args(["clone", "--depth", "1", "--branch", tag, repo])
-        .arg(source))?;
-    ensure!(
-        revision(source)? == rev,
-        "{repo} release {tag} does not match pinned revision {rev}"
-    );
-    Ok(())
-}
 fn sha(path: &Path) -> Result<String> {
     let mut f = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
     let mut h = Sha256::new();
@@ -67,17 +59,36 @@ pub fn copy(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 pub fn download(url: &str, path: &Path) -> Result<()> {
-    if path.is_file() {
-        return Ok(());
-    }
-    fs::create_dir_all(path.parent().context("download parent")?)?;
-    let tmp = path.with_extension("partial");
-    run(Command::new("curl")
-        .args(["--fail", "--location", "--retry", "3", "--output"])
-        .arg(&tmp)
-        .arg(url))?;
-    fs::rename(tmp, path)?;
+    ensure!(download_asset(url, path)?, "release asset not found: {url}");
     Ok(())
+}
+
+fn download_asset(url: &str, path: &Path) -> Result<bool> {
+    if path.is_file() {
+        return Ok(true);
+    }
+    let parent = path.parent().context("download parent")?;
+    fs::create_dir_all(parent)?;
+    let temp = tempfile::tempdir_in(parent)?;
+    let partial = temp.path().join("asset");
+    let result = Command::new("curl")
+        .args(["--fail", "--location", "--retry", "3", "--silent", "--show-error"])
+        .args(["--write-out", "%{http_code}", "--output"])
+        .arg(&partial)
+        .arg(url)
+        .output()
+        .with_context(|| format!("downloading {url}"))?;
+    if result.status.code() == Some(22) && result.stdout == b"404" {
+        return Ok(false);
+    }
+    ensure!(
+        result.status.success(),
+        "downloading {url} failed ({}): {}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr).trim()
+    );
+    fs::rename(partial, path)?;
+    Ok(true)
 }
 pub fn extract(file: &Path, to: &Path) -> Result<()> {
     run(Command::new("tar").arg("-xf").arg(file).arg("-C").arg(to))
@@ -88,25 +99,20 @@ fn archive(dir: &Path, out: &Path, manifest: &Manifest) -> Result<()> {
         serde_json::to_vec_pretty(manifest)?,
     )?;
     fs::create_dir_all(out)?;
-    let dest = out.join(format!(
-        "{}.tar.gz",
-        dir.file_name().context("archive name")?.to_string_lossy()
-    ));
+    let name = dir.file_name().context("archive name")?;
+    let filename = format!("{}.tar.gz", name.to_string_lossy());
+    let dest = out.join(&filename);
     let tmp = dest.with_extension("partial");
     run(Command::new("tar")
         .arg("-czf")
         .arg(&tmp)
         .arg("-C")
         .arg(dir.parent().context("archive parent")?)
-        .arg(dir.file_name().unwrap()))?;
+        .arg(name))?;
     fs::rename(tmp, &dest)?;
     fs::write(
         dest.with_extension("gz.sha256"),
-        format!(
-            "{}  {}\n",
-            sha(&dest)?,
-            dest.file_name().unwrap().to_string_lossy()
-        ),
+        format!("{}  {filename}\n", sha(&dest)?),
     )?;
     println!("{}", dest.display());
     Ok(())
@@ -122,141 +128,11 @@ pub fn dispatch(task: Task) -> Result<()> {
                 config.fixture_tag()
             );
         }
-        Task::Runtime { out } => assemble_runtime(&config, &out)?,
+        Task::Runtime { out } => runtime_archive::assemble(&config, &out)?,
         Task::Fixtures { source, out } => assemble_fixtures(&config, &source, &out)?,
         Task::Runner { binary, out } => assemble_runner(&binary, &out)?,
     }
     Ok(())
-}
-fn assemble_runtime(config: &runtime::Config, out: &Path) -> Result<()> {
-    let (target, lib) = runtime::platform()?;
-    let cache = env::var_os("REDSUITE_BUILD_CACHE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root().join("target/package-cache"));
-    fs::create_dir_all(&cache)?;
-    let temp = tempfile::tempdir()?;
-    let dir = temp.path().join(config.runtime_name()?);
-    fs::create_dir(&dir)?;
-    let agave = &config.pins.agave;
-    let agave_repo = "https://github.com/anza-xyz/agave";
-    let agave_tag = format!("v{}", agave.version);
-    let bin = dir.join("agave/bin");
-    let agave_url = if cfg!(target_os = "macos") {
-        let source = temp.path().join("agave-build");
-        clone_release(agave_repo, &agave_tag, &agave.revision, &source)?;
-        let build = cache.join(format!("agave-{}", agave.revision));
-        let binaries = ["solana-test-validator", "solana", "solana-keygen"];
-        run(Command::new("cargo")
-            .args(["build", "--release", "--locked", "--target", target])
-            .args(["-p", "agave-validator", "-p", "solana-cli", "-p", "solana-keygen"])
-            .args(binaries.into_iter().flat_map(|name| ["--bin", name]))
-            .current_dir(&source)
-            .env_remove("RUSTUP_TOOLCHAIN")
-            .env("RUSTFLAGS", "")
-            .env("CARGO_TARGET_DIR", &build))?;
-        for name in binaries {
-            copy(
-                &build.join(target).join("release").join(name),
-                &bin.join(name),
-            )?;
-        }
-        format!("{agave_repo}/tree/{}", agave.revision)
-    } else {
-        let url =
-            format!("{agave_repo}/releases/download/{agave_tag}/solana-release-{target}.tar.bz2");
-        let tarball = cache.join(format!("agave-{}-{target}.tar.bz2", agave.revision));
-        download(&url, &tarball)?;
-        extract(&tarball, &dir)?;
-        fs::rename(dir.join("solana-release"), dir.join("agave"))?;
-        url
-    };
-
-    let sbf = cache.join(format!("cargo-build-sbf-{}-{target}", agave.sbf_version));
-    // The standalone installer rejects an older bundled SBF binary ahead of ~/.cargo/bin.
-    let cargo_bin = env::home_dir().context("locating the Cargo bin directory")?.join(".cargo/bin");
-    let path = env::var_os("PATH").unwrap_or_default();
-    let path = env::join_paths(std::iter::once(cargo_bin).chain(env::split_paths(&path)))?;
-    run(Command::new("cargo")
-        .args(["install", "cargo-build-sbf", "--locked", "--version"])
-        .arg(format!("={}", agave.sbf_version))
-        .arg("--root")
-        .arg(&sbf)
-        .env("PATH", path))?;
-    for name in ["cargo-build-sbf", "cargo-test-sbf"] {
-        copy(&sbf.join("bin").join(name), &bin.join(name))?;
-    }
-
-    let rev = &config.pins.yellowstone.revision;
-    let srcurl = format!("https://github.com/rpcpool/yellowstone-grpc/archive/{rev}.tar.gz");
-    let src = cache.join(format!("{rev}.tar.gz"));
-    download(&srcurl, &src)?;
-    extract(&src, temp.path())?;
-    let source = temp.path().join(format!("yellowstone-grpc-{rev}"));
-    let plugin = if cfg!(target_os = "macos") {
-        // Upstream's build script uses git describe; an archive can otherwise
-        // inherit this checkout's Git identity or fail outside a repository.
-        let build_source = temp.path().join("yellowstone-build");
-        clone_release(
-            "https://github.com/rpcpool/yellowstone-grpc.git",
-            &config.pins.yellowstone_tag(),
-            rev,
-            &build_source,
-        )?;
-        let build = cache.join(format!("yellowstone-{rev}"));
-        run(Command::new("cargo")
-            .args([
-                "build",
-                "--release",
-                "--locked",
-                "--target",
-                target,
-                "-p",
-                "yellowstone-grpc-geyser",
-            ])
-            .current_dir(&build_source)
-            .env_remove("RUSTUP_TOOLCHAIN")
-            .env("RUSTFLAGS", "")
-            .env("CARGO_TARGET_DIR", &build))?;
-        build.join(target).join("release").join(lib)
-    } else {
-        let file = cache.join(format!("yellowstone-{rev}.so"));
-        download(
-            &format!(
-                "https://github.com/rpcpool/yellowstone-grpc/releases/download/{}/{lib}",
-                config.pins.yellowstone_tag()
-            ),
-            &file,
-        )?;
-        file
-    };
-    copy(&plugin, &dir.join("yellowstone").join(lib))?;
-    copy(&src, &dir.join("sources/yellowstone.tar.gz"))?;
-    copy(
-        &source.join("LICENSE"),
-        &dir.join("licenses/Yellowstone-LICENSE"),
-    )?;
-    download(
-        &format!(
-            "https://raw.githubusercontent.com/anza-xyz/agave/{}/LICENSE",
-            config.pins.agave.revision
-        ),
-        &dir.join("licenses/Agave-LICENSE"),
-    )?;
-    copy(
-        &root().join("LICENSE"),
-        &dir.join("licenses/RedSuite-LICENSE"),
-    )?;
-    let manifest = Manifest {
-        kind: "runtime".into(),
-        platform: target.into(),
-        inputs: BTreeMap::from([
-            ("components".into(), toml::to_string(&config.pins)?),
-            ("agave_url".into(), agave_url),
-            ("yellowstone_source".into(), srcurl),
-        ]),
-        ..Default::default()
-    };
-    archive(&dir, out, &manifest)
 }
 fn assemble_fixtures(config: &runtime::Config, source: &Path, out: &Path) -> Result<()> {
     let source = fs::canonicalize(source)?;
