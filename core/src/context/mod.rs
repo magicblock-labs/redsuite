@@ -292,7 +292,7 @@ impl ErCtx {
         self.faults.as_deref().and_then(OnceCell::get).map(Rc::as_ref)
     }
 
-    pub async fn restart(&self, config: RestartConfig) -> Result<RestartOutcome> {
+    pub async fn restart<T>(&self, config: RestartConfig<T>) -> Result<RestartOutcome<T>> {
         self.owner()
             .context("only a group ER is restartable through its context")?
             .lock()
