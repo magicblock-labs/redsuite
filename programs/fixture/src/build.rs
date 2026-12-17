@@ -64,13 +64,44 @@ impl Program {
         validator: Option<Pubkey>,
         commit_frequency_ms: u32,
     ) -> SolanaInstruction {
-        let metas = DelegateAccountMetas::from(DelegateAccounts::new(self.pda(id).0, self.id));
-        self.encode(
+        self.delegate_instruction(
+            payer,
+            id,
             Instruction::Delegate {
                 id,
                 validator,
                 commit_frequency_ms,
             },
+        )
+    }
+
+    pub fn delegate_with_increment(
+        self,
+        payer: Pubkey,
+        id: CellId,
+        validator: Pubkey,
+        commit_frequency_ms: u32,
+    ) -> SolanaInstruction {
+        self.delegate_instruction(
+            payer,
+            id,
+            Instruction::DelegateWithIncrement {
+                id,
+                validator,
+                commit_frequency_ms,
+            },
+        )
+    }
+
+    fn delegate_instruction(
+        self,
+        payer: Pubkey,
+        id: CellId,
+        instruction: Instruction,
+    ) -> SolanaInstruction {
+        let metas = DelegateAccountMetas::from(DelegateAccounts::new(self.pda(id).0, self.id));
+        self.encode(
+            instruction,
             vec![
                 AccountMeta::new(payer, true),
                 metas.delegated_account,

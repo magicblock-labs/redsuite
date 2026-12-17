@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     fmt, fs,
     fs::{File, OpenOptions},
     io::{ErrorKind, Write},
@@ -10,17 +11,19 @@ use hash::Hash;
 use instruction::Instruction;
 use pubkey::Pubkey;
 use redsuite_core::{
-    api::SendError,
+    api::{Api, SendError, TxError},
     commitment::CommitmentConfig,
     dlp::{delegation_record_pda, DelegationRecord, DELEGATION_PROGRAM_ID},
-    programs::{CellHeader, CellId, REDLINE},
-    Account, Result,
+    programs::{CellHeader, CellId, UndelegationOutcome, REDLINE},
+    Account, Result, TxSender,
 };
 use serde::{Deserialize, Serialize};
 use serde_with::{serde_as, DisplayFromStr};
 use signature::Signature;
+use transaction::Transaction;
 
 use crate::{
+    lifecycle,
     report::{Chain, Code, Report},
     target::{Binding, Session},
     Selection,
@@ -31,23 +34,25 @@ const DEFAULT_ACCOUNTS: u32 = 8;
 pub(crate) const MAX_ACCOUNTS: i64 = 10_000;
 const SPACE: u32 = CellHeader::SIZE as u32;
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Role {
     Load,
     Mirror,
     Roundtrip,
+    Lifecycle,
 }
 
 impl Role {
-    const ALL: [Self; 3] = [Self::Load, Self::Mirror, Self::Roundtrip];
+    const ALL: [Self; 4] = [Self::Load, Self::Mirror, Self::Roundtrip, Self::Lifecycle];
 
-    fn indices(self, count: u32) -> std::ops::Range<u64> {
+    fn indices(self, count: u32, lanes: u32) -> std::ops::Range<u64> {
         let count = u64::from(count);
         match self {
             Self::Load => 0..count,
             Self::Mirror => count..count + 1,
             Self::Roundtrip => count + 1..count + 2,
+            Self::Lifecycle => count + 2..count + 2 + 2 * u64::from(lanes),
         }
     }
 
@@ -61,10 +66,16 @@ impl Role {
 pub(crate) struct Readiness {
     role: Role,
     ready: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    unfinished: usize,
     #[serde_as(as = "Vec<DisplayFromStr>")]
     missing: Vec<Pubkey>,
     #[serde_as(as = "Vec<(DisplayFromStr, _)>")]
     incompatible: Vec<(Pubkey, String)>,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl fmt::Display for Readiness {
@@ -76,7 +87,11 @@ impl fmt::Display for Readiness {
             self.ready,
             self.missing.len(),
             self.incompatible.len()
-        )
+        )?;
+        if self.unfinished != 0 {
+            write!(fmt, ", {} unfinished", self.unfinished)?;
+        }
+        Ok(())
     }
 }
 
@@ -87,6 +102,8 @@ struct Manifest {
     binding: Binding,
     first_index: u64,
     accounts: u32,
+    #[serde(default, skip_serializing_if = "zero")]
+    lifecycle_cells: u32,
     pending: Option<Pending>,
     #[serde_as(as = "Vec<DisplayFromStr>")]
     roundtrip_signatures: Vec<Signature>,
@@ -94,11 +111,19 @@ struct Manifest {
     probe_pending: Option<(Chain, Pending)>,
 }
 
+fn zero(value: &u32) -> bool {
+    *value == 0
+}
+
 impl Manifest {
     fn check(&self, binding: &Binding) -> Result<()> {
         if self.version != VERSION
             || !(1..=MAX_ACCOUNTS as u32).contains(&self.accounts)
-            || self.first_index.checked_add(u64::from(self.accounts) + 1).is_none()
+            || self.lifecycle_cells > MAX_ACCOUNTS as u32
+            || self
+                .first_index
+                .checked_add(u64::from(self.accounts) + 1 + 2 * u64::from(self.lifecycle_cells))
+                .is_none()
         {
             return Err(anyhow!("incompatible pool manifest; choose a new --pool")
                 .context(Code::PoolMismatch));
@@ -115,17 +140,17 @@ impl Manifest {
 
 #[serde_as]
 #[derive(Clone, Copy, Serialize, Deserialize)]
-struct Pending {
+pub(crate) struct Pending {
     #[serde_as(as = "DisplayFromStr")]
     account: Pubkey,
     #[serde_as(as = "DisplayFromStr")]
-    signature: Signature,
+    pub(crate) signature: Signature,
     #[serde_as(as = "DisplayFromStr")]
     blockhash: Hash,
 }
 
 impl Pending {
-    fn new(account: Pubkey, tx: &transaction::Transaction) -> Self {
+    pub(crate) fn new(account: Pubkey, tx: &Transaction) -> Self {
         Self {
             account,
             signature: tx.signatures[0],
@@ -133,27 +158,35 @@ impl Pending {
         }
     }
 
-    async fn reconcile(self, api: &redsuite_core::api::Api) -> Result<()> {
-        // Read status after checking expiry: a transaction can land between
-        // an absent status and the blockhash becoming invalid.
+    pub(crate) async fn outcome(self, api: &Api) -> Result<PendingOutcome> {
+        // A transaction can land between an absent status and blockhash expiry.
         let valid = api.is_blockhash_valid(&self.blockhash).await?;
-        let status = api
+        let [status] = api
             .get_signature_statuses_with_history(&[self.signature])
             .await?
-            .into_iter()
-            .next()
-            .flatten();
-        let confirmed = status
-            .as_ref()
-            .is_some_and(|status| status.satisfies_commitment(CommitmentConfig::confirmed()));
-        if !confirmed && (status.is_some() || valid) {
-            return Err(anyhow!(
-                "transaction still unresolved; retry after confirmation or blockhash expiry"
-            )
-            .context(Code::UnknownOutcome));
+            .try_into()
+            .map_err(|_| anyhow!("expected one signature status"))?;
+        if let Some(status) = status {
+            if status.satisfies_commitment(CommitmentConfig::confirmed()) {
+                return Ok(match status.err {
+                    Some(err) => PendingOutcome::Failed(TxError { err }),
+                    None => PendingOutcome::Confirmed,
+                });
+            }
+        } else if !valid {
+            return Ok(PendingOutcome::Expired);
         }
-        Ok(())
+        Err(
+            anyhow!("transaction still unresolved; retry after confirmation or blockhash expiry")
+                .context(Code::UnknownOutcome),
+        )
     }
+}
+
+pub(crate) enum PendingOutcome {
+    Confirmed,
+    Failed(TxError),
+    Expired,
 }
 
 enum State {
@@ -184,9 +217,13 @@ impl Journal {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Access {
     Existing,
-    Prepare(Option<u32>),
+    Prepare {
+        accounts: Option<u32>,
+        lifecycle_cells: Option<u32>,
+    },
 }
 
 pub(crate) struct Pool {
@@ -201,7 +238,7 @@ impl Pool {
     }
 
     pub(crate) fn open(selection: &Selection, session: &Session, access: Access) -> Result<Self> {
-        let create = matches!(access, Access::Prepare(_));
+        let create = matches!(access, Access::Prepare { .. });
         let path = selection
             .state_dir
             .clone()
@@ -248,29 +285,42 @@ impl Pool {
             Err(error) => return Err(error).context("reading pool manifest"),
         };
         let (manifest, new) = match (manifest, access) {
-            (Some(data), access) => {
+            (Some(mut data), access) => {
                 data.check(&session.binding)?;
-                if let Access::Prepare(Some(count)) = access {
-                    if count != data.accounts {
+                let mut changed = false;
+                if let Access::Prepare { accounts, lifecycle_cells } = access {
+                    if accounts.is_some_and(|count| count != data.accounts) {
                         return Err(anyhow!(
                             "pool has {} write cells; choose a new --pool to change its size",
                             data.accounts
                         )
                         .context(Code::PoolMismatch));
                     }
+                    if let Some(count) = lifecycle_cells {
+                        if data.lifecycle_cells != 0 && data.lifecycle_cells != count {
+                            return Err(anyhow!(
+                                "pool has {} lifecycle cells; choose a new --pool to change its size",
+                                data.lifecycle_cells
+                            ).context(Code::PoolMismatch));
+                        }
+                        changed = data.lifecycle_cells != count;
+                        data.lifecycle_cells = count;
+                        data.check(&session.binding)?;
+                    }
                 }
-                (data, false)
+                (data, changed)
             }
             (None, Access::Existing) => {
                 return Err(anyhow!("pool {} has not been prepared", path.display())
                     .context(Code::SetupRequired));
             }
-            (None, Access::Prepare(count)) => (
+            (None, Access::Prepare { accounts, lifecycle_cells }) => (
                 Manifest {
                     version: VERSION,
                     binding: session.binding.clone(),
                     first_index: rand::random::<u64>() & (u64::MAX >> 1),
-                    accounts: count.unwrap_or(DEFAULT_ACCOUNTS),
+                    accounts: accounts.unwrap_or(DEFAULT_ACCOUNTS),
+                    lifecycle_cells: lifecycle_cells.unwrap_or_default(),
                     pending: None,
                     probe_pending: None,
                     roundtrip_signatures: Vec::new(),
@@ -286,26 +336,43 @@ impl Pool {
     }
 
     fn save(&self) -> Result<()> {
-        let tmp = self.path.with_extension("tmp");
-        let mut file = File::create(&tmp).context("writing pool manifest")?;
-        file.write_all(&json::to_vec(&self.manifest)?)?;
-        file.sync_all()?;
-        fs::rename(&tmp, &self.path).context("replacing pool manifest")?;
-        // Do not submit a transaction until its journal entry is durable.
-        File::open(self.path.parent().context("manifest has no directory")?)?.sync_all()?;
-        Ok(())
+        save(&self.path, &self.manifest)
     }
 
-    async fn inspect(&self, session: &Session, role: Role) -> Result<Vec<Cell>> {
+    pub(crate) fn lifecycle_ids(&self) -> impl Iterator<Item = (CellId, CellId)> + '_ {
+        let first = u64::from(self.manifest.accounts) + 2;
+        (0..u64::from(self.manifest.lifecycle_cells)).map(move |lane| {
+            let id = self.cell_id(first + 2 * lane);
+            (id, self.cell_id(first + 2 * lane + 1))
+        })
+    }
+
+    fn cell_id(&self, offset: u64) -> CellId {
+        CellId::new(
+            self.manifest.binding.payer,
+            self.manifest.first_index + offset,
+        )
+    }
+
+    async fn inspect(
+        &self,
+        session: &Session,
+        role: Role,
+        unfinished: &BTreeSet<Pubkey>,
+    ) -> Result<Vec<Cell>> {
         let manifest = &self.manifest;
         let api = session.base.api();
         let mut cells = Vec::new();
-        let indices = role.indices(manifest.accounts);
+        let indices = role.indices(manifest.accounts, manifest.lifecycle_cells);
         for range in (indices.start..indices.end).step_by(50) {
             let chunk: Vec<_> = (range..indices.end.min(range.saturating_add(50)))
-                .map(|offset| CellId::new(manifest.binding.payer, manifest.first_index + offset))
+                .map(|offset| self.cell_id(offset))
                 .map(|id| (id, REDLINE.pda(id).0))
+                .filter(|(_, key)| !unfinished.contains(key))
                 .collect();
+            if chunk.is_empty() {
+                continue;
+            }
             let keys: Vec<_> =
                 chunk.iter().flat_map(|(_, key)| [*key, delegation_record_pda(key)]).collect();
             let images = api
@@ -331,9 +398,10 @@ impl Pool {
         &self,
         session: &Session,
         role: Role,
+        unfinished: &BTreeSet<Pubkey>,
         report: &mut Report,
     ) -> Result<Vec<Pubkey>> {
-        let cells = self.inspect(session, role).await?;
+        let cells = self.inspect(session, role, unfinished).await?;
         let mut ready = Vec::new();
         let mut missing = Vec::new();
         let mut incompatible = Vec::new();
@@ -355,18 +423,36 @@ impl Pool {
         report.readiness.push(Readiness {
             role,
             ready: ready.len(),
+            unfinished: unfinished.len(),
             missing,
             incompatible,
         });
         outcome.map(|()| ready)
     }
 
+    fn roles(&self) -> impl Iterator<Item = Role> + use<> {
+        let lifecycle = self.manifest.lifecycle_cells != 0;
+        Role::ALL
+            .into_iter()
+            .filter(move |role| lifecycle || !matches!(role, Role::Lifecycle))
+    }
+
     pub(crate) async fn status(&self, session: &Session, report: &mut Report) -> Result<()> {
         report.stage("inspect_fixtures", Some(Chain::Base), None);
+        report.unfinished = lifecycle::unfinished(self)?;
+        let unfinished = report.unfinished.iter().map(|lane| lane.account).collect();
+        let none = BTreeSet::new();
         let mut result = Ok(());
-        for role in Role::ALL {
-            let checked = self.check(session, role, report).await;
+        for role in self.roles() {
+            let skip = if role == Role::Lifecycle { &unfinished } else { &none };
+            let checked = self.check(session, role, skip, report).await;
             result = result.and(checked.map(|_| ()));
+        }
+        if !report.unfinished.is_empty() {
+            return Err(
+                anyhow!("unfinished lifecycle cycles; run load lifecycle to reconcile")
+                    .context(Code::UnknownOutcome),
+            );
         }
         result
     }
@@ -378,7 +464,7 @@ impl Pool {
         report: &mut Report,
     ) -> Result<Vec<Pubkey>> {
         report.stage("inspect_fixtures", Some(Chain::Base), None);
-        let result = self.check(session, role, report).await;
+        let result = self.check(session, role, &BTreeSet::new(), report).await;
         if result.is_err() && matches!(role, Role::Roundtrip) {
             for &signature in &self.manifest.roundtrip_signatures {
                 report.signed(signature);
@@ -402,7 +488,7 @@ impl Pool {
         for (chain, entry) in pending.into_iter().flatten() {
             report.stage("reconcile_transaction", Some(chain), Some(entry.account));
             report.signed(entry.signature);
-            entry.reconcile(session.sender(chain).api()).await?;
+            entry.outcome(session.sender(chain).api()).await?;
         }
         if pending.iter().any(Option::is_some) {
             self.manifest.pending = None;
@@ -416,11 +502,18 @@ impl Pool {
         report.stage("check_programs", Some(Chain::Base), None);
         session.programs().await?;
         self.reconcile(session, report).await?;
+        report.unfinished = lifecycle::unfinished(self)?;
+        if !report.unfinished.is_empty() {
+            return Err(
+                anyhow!("unfinished lifecycle cycles; run load lifecycle to reconcile")
+                    .context(Code::UnknownOutcome),
+            );
+        }
 
         report.stage("inspect_fixtures", Some(Chain::Base), None);
         let mut missing = Vec::new();
-        for role in Role::ALL {
-            for cell in self.inspect(session, role).await? {
+        for role in self.roles() {
+            for cell in self.inspect(session, role, &BTreeSet::new()).await? {
                 match cell.state {
                     State::Ready => {}
                     State::Missing => missing.push((role, cell)),
@@ -465,23 +558,7 @@ impl Pool {
             self.manifest.roundtrip_signatures.push(pending.signature);
         }
         self.record(journal, Some(pending))?;
-        let api = sender.api();
-        let outcome =
-            match api.try_send_transaction(&transaction).await.context(Code::UnknownOutcome)? {
-                Err(error) => Err(error.into()),
-                Ok(signature) if signature == pending.signature => api
-                    .try_confirm(&signature)
-                    .await
-                    .context(Code::UnknownOutcome)?
-                    .map(|()| signature)
-                    .map_err(SendError::from),
-                Ok(_) => {
-                    return Err(
-                        anyhow!("sendTransaction acknowledged a different signature")
-                            .context(Code::UnknownOutcome),
-                    )
-                }
-            };
+        let outcome = send(sender, &transaction).await?;
         self.record(journal, None)?;
         Ok(outcome)
     }
@@ -493,6 +570,50 @@ impl Pool {
         }
         self.save()
     }
+}
+
+/// An outer error leaves delivery or confirmation unknown.
+pub(crate) async fn send(
+    sender: &TxSender,
+    transaction: &Transaction,
+) -> Result<std::result::Result<Signature, SendError>> {
+    let signature = match broadcast(sender.api(), transaction).await? {
+        Ok(signature) => signature,
+        Err(error) => return Ok(Err(error.into())),
+    };
+    Ok(confirm(sender.api(), &signature).await?.map(|()| signature).map_err(Into::into))
+}
+
+pub(crate) async fn broadcast(
+    api: &Api,
+    tx: &Transaction,
+) -> Result<std::result::Result<Signature, redsuite_core::api::RpcError>> {
+    let outcome = api.try_send_transaction(tx).await.context(Code::UnknownOutcome)?;
+    if outcome.as_ref().is_ok_and(|signature| *signature != tx.signatures[0]) {
+        return Err(
+            anyhow!("sendTransaction acknowledged a different signature")
+                .context(Code::UnknownOutcome),
+        );
+    }
+    Ok(outcome)
+}
+
+pub(crate) async fn confirm(
+    api: &Api,
+    signature: &Signature,
+) -> Result<std::result::Result<(), TxError>> {
+    api.try_confirm(signature).await.context(Code::UnknownOutcome)
+}
+
+pub(crate) fn save(path: &Path, data: &impl Serialize) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut file = File::create(&tmp).context("writing pool state")?;
+    file.write_all(&json::to_vec(data)?)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path).context("replacing pool state")?;
+    // Do not send a transaction until its journal entry is durable.
+    File::open(path.parent().context("pool state has no directory")?)?.sync_all()?;
+    Ok(())
 }
 
 fn incompatible_fixture(key: Pubkey, reason: &str) -> anyhow::Error {
@@ -521,13 +642,8 @@ fn inspect_cell(
             account.owner
         ));
     }
-    if account.data.len() != SPACE as usize
-        || !CellHeader::try_decode(&account.data).is_ok_and(|header| header.id == id)
-    {
-        return State::Incompatible(format!(
-            "expected fixture layout ({SPACE} bytes) and cell identity; observed {} bytes",
-            account.data.len()
-        ));
+    if let Err(error) = header(account, id) {
+        return State::Incompatible(format!("{error:#}"));
     }
     if role.delegated() {
         let matches = record.as_ref().is_some_and(|record| {
@@ -545,4 +661,20 @@ fn inspect_cell(
         return State::Incompatible("unexpected active delegation".into());
     }
     State::Ready
+}
+
+pub(crate) fn header(account: &Account, id: CellId) -> Result<CellHeader> {
+    anyhow::ensure!(
+        account.data.len() == CellHeader::SIZE,
+        "expected {} fixture bytes, observed {}",
+        CellHeader::SIZE,
+        account.data.len(),
+    );
+    let header = CellHeader::try_decode(&account.data)?;
+    anyhow::ensure!(header.id == id, "unexpected cell identity");
+    anyhow::ensure!(
+        header.undelegation == UndelegationOutcome::Accept,
+        "unexpected undelegation policy"
+    );
+    Ok(header)
 }

@@ -9,6 +9,7 @@ pub use dlp_api::{
         delegation_metadata_pda_from_delegated_account as delegation_metadata_pda,
         delegation_record_pda_from_delegated_account as delegation_record_pda,
         magic_fee_vault_pda_from_validator as magic_fee_vault_pda,
+        undelegation_request_pda_from_delegated_account as undelegation_request_pda,
         validator_fees_vault_pda_from_validator as validator_fees_vault_pda,
     },
     state::DelegationRecord,

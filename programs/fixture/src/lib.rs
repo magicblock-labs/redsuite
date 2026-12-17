@@ -47,6 +47,11 @@ pub enum Instruction {
     },
     // Magic appends its externally encoded response after this discriminator.
     HandleResult,
+    DelegateWithIncrement {
+        id: CellId,
+        validator: Pubkey,
+        commit_frequency_ms: u32,
+    },
 }
 
 impl Instruction {
