@@ -15,7 +15,7 @@ use tracing::{debug, info};
 use super::prepare;
 use crate::catalog;
 
-const FAMILIES: [Family; 3] = [Family::Redshift, Family::Redhat, Family::Redline];
+const FAMILIES: [Family; 2] = [Family::Redshift, Family::Redhat];
 const OWNER: &str = "continuous";
 
 fn cases() -> Result<Vec<(Family, ScenarioEntry)>> {
@@ -53,7 +53,7 @@ async fn run_round(
     let mut running = FuturesUnordered::new();
     let mut failed = Vec::new();
     for (family, entry) in cases {
-        let exclusive = family == Family::Redline || matches!(entry.er, Er::Exclusive(_));
+        let exclusive = matches!(entry.er, Er::Exclusive(_));
         let keep = if exclusive { 0 } else { limit - 1 };
         settle(&mut running, keep, &mut failed).await;
         if !failed.is_empty() || config.stopped() {

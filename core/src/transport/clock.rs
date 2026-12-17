@@ -1,12 +1,7 @@
 use std::{
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
-
-use crate::runner::Delivery;
 
 pub struct SendClock {
     epoch: Instant,
@@ -60,33 +55,5 @@ impl SendClock {
         }
         let now = self.epoch.elapsed().as_micros() as u64;
         Some(now.saturating_sub(stamp - 1).min(u64::from(u32::MAX)) as u32)
-    }
-
-    pub fn stamped<D: Delivery>(self: &Arc<Self>, id: u64, inner: D) -> Stamped<D> {
-        Stamped::new(Some(self.clone()), id, inner)
-    }
-}
-
-pub struct Stamped<D> {
-    clock: Option<Arc<SendClock>>,
-    id: u64,
-    inner: D,
-}
-
-impl<D: Delivery> Stamped<D> {
-    pub fn new(clock: Option<Arc<SendClock>>, id: u64, inner: D) -> Self {
-        Self { clock, id, inner }
-    }
-}
-
-impl<D: Delivery> Delivery for Stamped<D> {
-    const ORIGIN: &'static str = D::ORIGIN;
-    type Fut = D::Fut;
-
-    fn deliver(self, sent: Instant) -> D::Fut {
-        if let Some(clock) = &self.clock {
-            clock.stamp(self.id, sent);
-        }
-        self.inner.deliver(sent)
     }
 }

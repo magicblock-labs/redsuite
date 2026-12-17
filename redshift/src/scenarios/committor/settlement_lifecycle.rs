@@ -19,8 +19,8 @@ use signer::Signer;
 use solana_instruction_error::InstructionError;
 use tracing::instrument;
 
-use super::check_lockout;
 use crate::{program::DELEGATION_PROGRAM_ID, PAYER_LAMPORTS};
+use redsuite_core::api::check_write_lockout;
 
 const LARGE_ACCOUNT_SPACE: u32 = 2 * 1024;
 const ROLLBACK_SLOTS: u64 = 30;
@@ -190,7 +190,7 @@ impl SettlementLifecycle {
                 .await?
                 .err()
                 .context("ER write accepted after undelegation request")?;
-            check_lockout(&error)?;
+            check_write_lockout(&error)?;
         }
 
         self.settled(&pdas, &signature, SettlementMode::Undelegate, 2).await?;
@@ -249,7 +249,7 @@ impl SettlementLifecycle {
                 .await?
                 .err()
                 .context("base write accepted after redelegation")?;
-            check_lockout(&error)?;
+            check_write_lockout(&error)?;
         }
 
         for cell in &cells {
@@ -525,7 +525,7 @@ impl SettlementLifecycle {
             .await?
             .err()
             .context("ER write accepted after failed base undelegation")?;
-        check_lockout(&error)?;
+        check_write_lockout(&error)?;
         Ok(())
     }
 

@@ -6,7 +6,7 @@ use keypair::Keypair;
 use pubkey::Pubkey;
 
 use redsuite_core::{
-    api::transaction_meta,
+    api::{check_write_lockout, transaction_meta},
     dlp,
     netfault::{Faults, Proxy, Selector},
     prep,
@@ -302,7 +302,7 @@ async fn isolate(
             )
             .await?;
         let error = stale_write.err().context("the old validator wrote the reassigned account")?;
-        super::check_lockout(&error)?;
+        check_write_lockout(&error)?;
         let stale_commit = er_a
             .ctx()
             .try_submit_and_confirm(
