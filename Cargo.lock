@@ -1507,7 +1507,7 @@ checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 
 [[package]]
 name = "fixture"
-version = "3.9.3"
+version = "3.10.0"
 dependencies = [
  "bincode",
  "ephemeral-rollups-sdk",
@@ -3770,7 +3770,7 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "redhat"
-version = "3.9.3"
+version = "3.10.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3810,7 +3810,7 @@ dependencies = [
 
 [[package]]
 name = "redhat-interface"
-version = "3.9.3"
+version = "3.10.0"
 dependencies = [
  "fixture",
  "solana-pubkey 4.4.0",
@@ -3818,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "redhat-program"
-version = "3.9.3"
+version = "3.10.0"
 dependencies = [
  "fixture",
  "redhat-interface",
@@ -3827,7 +3827,7 @@ dependencies = [
 
 [[package]]
 name = "redline"
-version = "3.9.3"
+version = "3.10.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -3847,7 +3847,7 @@ dependencies = [
 
 [[package]]
 name = "redline-interface"
-version = "3.9.3"
+version = "3.10.0"
 dependencies = [
  "ephemeral-rollups-sdk",
  "fixture",
@@ -3856,7 +3856,7 @@ dependencies = [
 
 [[package]]
 name = "redline-program"
-version = "3.9.3"
+version = "3.10.0"
 dependencies = [
  "fixture",
  "redline-interface",
@@ -3874,7 +3874,7 @@ dependencies = [
 
 [[package]]
 name = "redshift"
-version = "3.9.3"
+version = "3.10.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3924,7 +3924,7 @@ dependencies = [
 
 [[package]]
 name = "redshift-interface"
-version = "3.9.3"
+version = "3.10.0"
 dependencies = [
  "fixture",
  "solana-pubkey 4.4.0",
@@ -3932,7 +3932,7 @@ dependencies = [
 
 [[package]]
 name = "redshift-program"
-version = "3.9.3"
+version = "3.10.0"
 dependencies = [
  "fixture",
  "redshift-interface",
@@ -3941,7 +3941,7 @@ dependencies = [
 
 [[package]]
 name = "redsuite"
-version = "3.9.3"
+version = "3.10.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3958,7 +3958,7 @@ dependencies = [
 
 [[package]]
 name = "redsuite-core"
-version = "3.9.3"
+version = "3.10.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7265,7 +7265,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "upgrade-probe"
-version = "3.9.3"
+version = "3.10.0"
 dependencies = [
  "redline-interface",
  "solana-program 5.1.0",
@@ -7885,7 +7885,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "3.9.3"
+version = "3.10.0"
 dependencies = [
  "anyhow",
  "clap",
