@@ -350,7 +350,8 @@ impl SettlementLifecycle {
             ensure!(
                 outcome
                     == Err(TxError {
-                        err: TransactionError::InstructionError(0, expected)
+                        err: TransactionError::InstructionError(0, expected),
+                        logs: Vec::new(),
                     }),
                 "foreign {what}: {outcome:?}"
             );

@@ -14,6 +14,7 @@ use tokio::task::LocalSet;
 use tracing::{debug, error, instrument, Span};
 
 use crate::{
+    api::{SendError, TxError},
     catalog::{Er, ErGroup, Fixture, ScenarioEntry},
     config::ExecutionConfig,
     context::{BaseCtx, ErCtx},
@@ -216,7 +217,16 @@ impl RunRecord {
         }
         match &self.outcome {
             Err(error) => {
-                error!(seed, seconds = self.wall_seconds, error = %format_args!("{error:#}"), "failed")
+                error!(seed, seconds = self.wall_seconds, error = %format_args!("{error:#}"), "failed");
+                let transaction = error.downcast_ref::<TxError>().or_else(|| {
+                    error.downcast_ref::<SendError>().and_then(|error| match error {
+                        SendError::Execution(transaction) => Some(transaction),
+                        SendError::Rejected(_) => None,
+                    })
+                });
+                if let Some(transaction) = transaction {
+                    eprintln!("\nTransaction logs:\n{}", transaction.logs.join("\n"));
+                }
             }
             Ok(()) => error!(seed, "verdict failed"),
         }
