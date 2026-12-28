@@ -81,14 +81,17 @@ pub fn wipe_storage() -> Result<Vec<PathBuf>> {
 }
 
 fn sweep(dir: &Path) -> Result<Vec<PathBuf>> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(Vec::new());
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", dir.display())),
     };
     let mut removed = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let outcome = if path.is_dir() {
+        let outcome = if entry.file_type()?.is_dir() {
             if !(STACK_STORAGE.contains(&name.as_str()) || name.starts_with("er-")) {
                 continue;
             }

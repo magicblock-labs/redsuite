@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs, fs::OpenOptions, path::Path, time::Duration};
+use std::{collections::BTreeMap, fs, fs::OpenOptions, io::ErrorKind, path::Path, time::Duration};
 
 use anyhow::{ensure, Context};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -65,10 +65,12 @@ pub fn identity_for_label(label: &str) -> Result<Keypair> {
         .open(dir.join(POOL_LOCK_FILE))?;
     lock.lock()?;
     let map_path = dir.join(POOL_MAP_FILE);
-    let mut assignments: BTreeMap<String, usize> = fs::read_to_string(&map_path)
-        .ok()
-        .and_then(|raw| json::from_str(&raw).ok())
-        .unwrap_or_default();
+    // Treating a damaged map as empty can assign a live validator's identity twice.
+    let mut assignments: BTreeMap<String, usize> = match fs::read_to_string(&map_path) {
+        Ok(raw) => json::from_str(&raw).context("invalid identity-pool.json")?,
+        Err(error) if error.kind() == ErrorKind::NotFound => BTreeMap::new(),
+        Err(error) => return Err(error).context("reading identity-pool.json"),
+    };
 
     let slot = match assignments.get(label) {
         Some(slot) => *slot,
@@ -81,11 +83,12 @@ pub fn identity_for_label(label: &str) -> Result<Keypair> {
                 state.er_identity_pool.len()
             );
             assignments.insert(label.to_owned(), slot);
-            fs::write(&map_path, json::to_string(&assignments)?)?;
+            state::write_json(&map_path, &assignments)?;
             slot
         }
     };
-    Keypair::try_from(&state.er_identity_pool[slot][..])
+    let bytes = state.er_identity_pool.get(slot).context("identity slot outside the pool")?;
+    Keypair::try_from(bytes.as_slice())
         .with_context(|| format!("corrupt state.json: bad pool identity {slot}"))
 }
 

@@ -246,41 +246,33 @@ enum Completion {
 }
 
 impl Completion {
-    fn done(&self, admitted: u64) -> bool {
+    fn signal(&self) -> Option<(Option<Instant>, &watch::Receiver<bool>)> {
         match self {
-            Self::Iterations(total, until) => {
-                admitted >= *total
-                    || until.as_ref().is_some_and(|(deadline, stop)| {
-                        Instant::now() >= *deadline || *stop.borrow() || stop.has_changed().is_err()
-                    })
-            }
-            Self::Until { deadline, stop } => {
-                deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                    || *stop.borrow()
-                    || stop.has_changed().is_err()
-            }
+            Self::Iterations(_, None) => None,
+            Self::Iterations(_, Some((deadline, stop))) => Some((Some(*deadline), stop)),
+            Self::Until { deadline, stop } => Some((*deadline, stop)),
         }
     }
 
+    fn done(&self, admitted: u64) -> bool {
+        matches!(self, Self::Iterations(total, _) if admitted >= *total)
+            || self.signal().is_some_and(|(deadline, stop)| {
+                deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    || *stop.borrow()
+                    || stop.has_changed().is_err()
+            })
+    }
+
     async fn stopped(&self) {
-        match self {
-            Completion::Iterations(_, None) => pending().await,
-            Completion::Iterations(_, Some((deadline, stop))) => {
-                let mut stop = stop.clone();
-                tokio::select! { _ = stop.wait_for(|stop| *stop) => {}, _ = time::sleep_until((*deadline).into()) => {} }
-            }
-            Completion::Until { deadline, stop } => {
-                let mut stop = stop.clone();
-                tokio::select! {
-                    _ = stop.wait_for(|stop| *stop) => {}
-                    _ = async {
-                        match deadline {
-                            Some(deadline) => time::sleep_until((*deadline).into()).await,
-                            None => pending().await,
-                        }
-                    } => {}
-                }
-            }
+        let Some((deadline, stop)) = self.signal() else {
+            return pending().await;
+        };
+        let mut stop = stop.clone();
+        let stopped = stop.wait_for(|stop| *stop);
+        if let Some(deadline) = deadline {
+            let _ = time::timeout_at(deadline.into(), stopped).await;
+        } else {
+            let _ = stopped.await;
         }
     }
 }

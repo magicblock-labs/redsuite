@@ -166,20 +166,28 @@ fn verify_final_state(
 ) -> Result<()> {
     let expected_hash = HashState::chain(causal::HASH_INIT.to_bytes(), hash_iters);
     let expected_sum = (read_span as u64) * u64::from(ACCOUNT_SPACE);
+    ensure!(
+        accounts.len() == last_ids.len(),
+        "missing lane observations"
+    );
     for (account, last_id) in accounts.iter().zip(last_ids) {
         let Some(last_id) = *last_id else {
             continue;
         };
         let account = account.as_ref().context("pda not on er")?;
         let data = &account.data;
+        ensure!(
+            data.len() == ACCOUNT_SPACE as usize,
+            "wrong account size for id {last_id}"
+        );
         let mode = mode_for(last_id);
         ensure!(CellHeader::written_id(data) == Some(last_id));
         match mode {
             Mode::PatternWrite => {
-                let filled = data[layout::DATA_OFFSET..]
-                    .chunks_exact(layout::ID_SIZE)
-                    .all(|chunk| chunk == last_id.to_le_bytes());
-                ensure!(filled);
+                let (words, remainder) =
+                    data[layout::DATA_OFFSET..].as_chunks::<{ layout::ID_SIZE }>();
+                let expected = last_id.to_le_bytes();
+                ensure!(remainder.is_empty() && words.iter().all(|word| *word == expected));
             }
             Mode::HashCompute => {
                 let hash = &data[layout::HASH_OFFSET..layout::HASH_OFFSET + layout::HASH_SIZE];

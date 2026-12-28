@@ -62,16 +62,17 @@ impl EventBuffer {
     }
 
     fn observe(&mut self, (key, topic): (u64, Topic), payload: &LazyValue<'_>) -> ControlFlow<()> {
-        match json::from_str(payload.as_raw_str()) {
-            Ok(event) => {
-                if let Some(events) = self.by_key.get_mut(&key) {
-                    events.push_back(event);
-                }
-            }
-            Err(_) => self.malformed += 1,
+        let Ok(event) = json::from_str::<Value>(payload.as_raw_str()) else {
+            self.malformed += 1;
+            return Continue(());
+        };
+        // A receipt is not terminal. Keep the route until the execution result.
+        let confirmed =
+            topic == Topic::Signature && subscription::processed_signature(payload).is_some();
+        if let Some(events) = self.by_key.get_mut(&key) {
+            events.push_back(event);
         }
-        // Signature subscriptions are removed by the server after confirmation.
-        if matches!(topic, Topic::Signature) {
+        if confirmed {
             Break(())
         } else {
             Continue(())

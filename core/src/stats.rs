@@ -110,20 +110,12 @@ impl StreamingStats {
         self.reservoir.sort_unstable();
 
         let avg = self.mean as i32;
-        let median = if !self.reservoir.is_empty() {
-            self.reservoir[self.reservoir.len() / 2] as i32
-        } else {
-            avg
-        };
-
-        let q95_count = (self.reservoir.len() as f64 * 0.95).ceil() as usize;
-        let p95_idx = if invertedq {
-            self.reservoir.len().saturating_sub(q95_count + 1)
-        } else {
-            q95_count.saturating_sub(1).min(self.reservoir.len() - 1)
-        };
-        let quantile95 =
-            if !self.reservoir.is_empty() { self.reservoir[p95_idx] as i32 } else { avg };
+        let len = self.reservoir.len();
+        let median = self.reservoir.get(len / 2).map_or(avg, |&value| value as i32);
+        // Throughput ranks from the high end, latency from the low end.
+        let rank = (len as f64 * 0.95).ceil() as usize;
+        let index = if invertedq { len - rank } else { rank.saturating_sub(1) };
+        let quantile95 = self.reservoir.get(index).map_or(avg, |&value| value as i32);
 
         let variance = if self.count > 1 { self.m2 / self.count as f64 } else { 0.0 };
         let stddev = variance.sqrt() as u32;

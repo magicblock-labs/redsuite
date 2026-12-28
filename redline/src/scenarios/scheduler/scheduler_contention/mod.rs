@@ -429,12 +429,17 @@ impl Scenario<(ScenarioReport, Result<()>)> for SchedulerContention {
         let payer_keys: Vec<Pubkey> = payers.iter().map(Signer::pubkey).collect();
         er.await_cloned_payers(&payer_keys).await?;
 
-        let pairs: Vec<Pair> = pair_accounts
-            .chunks_exact(2)
+        let (accounts, remainder) = pair_accounts.as_chunks::<2>();
+        ensure!(
+            remainder.is_empty() && accounts.len() == profile.pairs,
+            "incomplete causal pairs"
+        );
+        let pairs: Vec<Pair> = accounts
+            .iter()
             .enumerate()
             .map(|(index, accounts)| Pair {
                 chain: CausalPair::new(
-                    [accounts[0], accounts[1]],
+                    *accounts,
                     chain_payers[index * PAYERS_PER_PAIR..(index + 1) * PAYERS_PER_PAIR]
                         .iter()
                         .map(|payer| er.sender(Rc::new(payer.insecure_clone())))
