@@ -398,7 +398,7 @@ async fn poll_status(rpc: Url, ws: Url, tracker: SharedTracker) {
                     )
                     .await
                     {
-                        Ok(Ok(results)) if results.len() == batch.len() => results,
+                        Ok(Ok(results)) => results,
                         _ => {
                             event(tracker, Count::StatusRpcError);
                             return;

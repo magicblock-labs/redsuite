@@ -120,7 +120,7 @@ impl UnpaidWork {
         let start = fixture.er.api().get_slot().await?;
         let (claims, sent) = tx.send_claimed(&fixture.er, false).await?;
         let error = sent.err().context("stale transaction admitted")?;
-        ensure!(error.error.code.code() == -32003, "{error}");
+        ensure!(error.is_transaction_verification(), "{error}");
         charged("stale transaction", claims, observed, COLD_INPUTS)?;
         fixture.not_admitted(&tx.signature, start, None).await?;
 

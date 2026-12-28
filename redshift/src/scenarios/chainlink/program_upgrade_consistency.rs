@@ -2,14 +2,14 @@ use std::{cell::Cell, fs, rc::Rc, slice, time::Duration};
 use tokio::sync::Notify;
 
 use account::Account;
-use anyhow::{anyhow, ensure, Context};
+use anyhow::{anyhow, bail, ensure, Context};
 use futures_util::future::{try_join, try_join_all};
 use keypair::Keypair;
 use pubkey::Pubkey;
 use redsuite_core::{
     api::{custom_error_code, transaction_logs, transaction_meta},
     catalog::Fixture,
-    netfault::{Faults, Proxy, Selector},
+    netfault::{Faults, Proxy, RuleHandle, Selector},
     programs::{CellHeader, UpgradeProbe},
     redline::Accounts,
     topology::{self, ErOptions, PrivateEr},
@@ -26,7 +26,6 @@ use tracing::{instrument, Span};
 use crate::{program::layout, PAYER_LAMPORTS};
 
 const TIMEOUT: Duration = Duration::from_secs(90);
-const FETCH_FAILURE: &str = "upgrade probe cold fetch unavailable";
 const PHASES: [&str; 4] = ["before upgrade", "held", "released", "converged"];
 
 /// Uploads loader-buffer bytes on base before the upgrade-observation race begins.
@@ -231,52 +230,52 @@ struct Invocations<'a> {
 impl Invocations<'_> {
     /// Starts with a loading failure, then keeps traffic active through all upgrade phases.
     async fn run(mut self) -> Result<()> {
-        let mut loading_failure = Some(
-            self.faults.reject(
-                Selector::methods(&["getAccountInfo", "getMultipleAccounts"])
-                    .http()
-                    .response()
-                    .account(&self.program_id),
-                FETCH_FAILURE,
-            ),
+        let fault = self.faults.reject(
+            Selector::methods(&["getAccountInfo", "getMultipleAccounts"])
+                .http()
+                .response()
+                .account(&self.program_id),
+            "upgrade probe cold fetch unavailable",
         );
-        let mut id = 0;
+        let mut id = 1;
+        self.invoke(id, Some(fault)).await?;
         while !self.progress.done.get() {
             id += 1;
-            self.invoke(id, loading_failure.is_some()).await?;
-            if let Some(fault) = loading_failure.take() {
-                fault.remove();
-            }
+            self.invoke(id, None).await?;
         }
         Ok(())
     }
 
     /// Checks one invocation's version marker, rollback, and resulting account images.
     #[instrument(skip_all, level = "error", fields(phase))]
-    async fn invoke(&mut self, id: u64, injecting: bool) -> Result<()> {
+    async fn invoke(&mut self, id: u64, fault: Option<RuleHandle>) -> Result<()> {
         let instruction =
             UpgradeProbe::at(self.program_id).write(id, id.is_multiple_of(4), self.keys);
         let tx = self.sender.prepare(slice::from_ref(&instruction)).await?;
         let signature = tx.signatures[0];
         let current = self.progress.phase.get();
         Span::current().record("phase", PHASES[current]);
-        match self.er.api().try_send_transaction(&tx).await? {
-            Err(rpc) => {
+        match (self.er.api().try_send_transaction(&tx).await?, fault) {
+            (Err(rpc), Some(fault)) => {
+                ensure!(rpc.is_transaction_verification(), "{rpc}");
                 ensure!(
-                    rpc.error.code.code() == -32003
-                        && if injecting {
-                            rpc.error.message.contains(FETCH_FAILURE)
-                        } else {
-                            matches!(current, 1 | 2)
-                        }
+                    fault.hits() > 0,
+                    "first invocation never fetched the cold program"
+                );
+                fault.remove();
+            }
+            (Err(rpc), None) => {
+                ensure!(
+                    matches!(current, 1 | 2) && rpc.is_transaction_verification(),
+                    "{rpc}"
                 );
             }
-            Ok(_) => {
-                ensure!(!injecting);
+            (Ok(_), Some(_)) => bail!("cold program load unexpectedly succeeded"),
+            (Ok(_), None) => {
                 let outcome = self.er.api().await_transaction(&signature).await?;
                 self.verify(&outcome, id, current)?;
             }
-        };
+        }
         let state = self
             .er
             .accounts(self.keys)

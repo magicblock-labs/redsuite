@@ -141,7 +141,7 @@ impl Signed {
     pub async fn copies(&self, er: &ErCtx, count: usize) -> Result<()> {
         for result in join_all((0..count).map(|_| self.send(er))).await {
             if let Err(error) = result? {
-                ensure!(error.error.code.code() == -32003);
+                ensure!(error.is_transaction_verification(), "{error}");
             }
         }
         Ok(())

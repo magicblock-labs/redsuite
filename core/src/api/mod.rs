@@ -1,7 +1,7 @@
 use std::{collections::HashMap, rc::Rc, result};
 
 use account::Account;
-use anyhow::Context;
+use anyhow::{ensure, Context};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use hash::Hash;
@@ -52,6 +52,14 @@ use crate::{
 };
 
 pub const BLOCK_CLEANED_UP: i64 = -32001;
+
+impl RpcError {
+    /// The code identifies the rejection class, not the cause. Provider
+    /// diagnostics may be redacted; use the fault proxy to witness a failed fetch.
+    pub fn is_transaction_verification(&self) -> bool {
+        self.error.code.code() == -32003
+    }
+}
 
 /// A known execution failure, distinct from an unconfirmed or transport-failed submission.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -212,6 +220,12 @@ impl Api {
         let accounts: Vec<Option<UiAccount>> = self
             .call_value(RpcRequest::GetMultipleAccounts, &(keys, account_config()))
             .await?;
+        ensure!(
+            accounts.len() == pks.len(),
+            "getMultipleAccounts returned {} entries for {} keys",
+            accounts.len(),
+            pks.len()
+        );
         accounts
             .into_iter()
             .map(|account| account.map(decode_account).transpose())
@@ -302,13 +316,17 @@ impl Api {
         }
         let response: RpcResponse =
             self.rpc.post(RpcRequest::SendTransaction, body.body.clone()).await?;
-        let rejected = match response {
-            RpcResponse::Single(reply) => usize::from(matches!(reply, Output::Failure(_))),
-            RpcResponse::Batch(replies) => {
-                replies.iter().filter(|reply| matches!(reply, Output::Failure(_))).count()
-            }
+        let replies = match &response {
+            RpcResponse::Single(reply) => std::slice::from_ref(reply),
+            RpcResponse::Batch(replies) => replies.as_slice(),
         };
-        Ok(rejected)
+        ensure!(
+            replies.len() == body.count,
+            "sendTransaction returned {} replies for {} requests",
+            replies.len(),
+            body.count
+        );
+        Ok(replies.iter().filter(|reply| matches!(reply, Output::Failure(_))).count())
     }
 
     pub async fn send_transaction(&self, tx: &Transaction) -> Result<Signature> {
@@ -356,12 +374,19 @@ impl Api {
         signatures: &[Signature],
         config: Option<RpcSignatureStatusConfig>,
     ) -> Result<Vec<Option<TransactionStatus>>> {
-        let signatures: Vec<_> = signatures.iter().map(ToString::to_string).collect();
+        let encoded: Vec<_> = signatures.iter().map(ToString::to_string).collect();
         let method = RpcRequest::GetSignatureStatuses;
-        match config {
-            Some(config) => self.call_value(method, &(signatures, config)).await,
-            None => self.call_value(method, &(signatures,)).await,
-        }
+        let statuses: Vec<Option<TransactionStatus>> = match config {
+            Some(config) => self.call_value(method, &(encoded, config)).await,
+            None => self.call_value(method, &(encoded,)).await,
+        }?;
+        ensure!(
+            statuses.len() == signatures.len(),
+            "getSignatureStatuses returned {} entries for {} signatures",
+            statuses.len(),
+            signatures.len()
+        );
+        Ok(statuses)
     }
 
     /// Reads receipts without JSON's per-instruction base58 encoding, which is
