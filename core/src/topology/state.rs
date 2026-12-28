@@ -111,9 +111,13 @@ pub(super) fn read_state() -> Option<StackState> {
 }
 
 pub(super) fn write_state(state: &StackState) -> Result<()> {
-    let tmp = state_path().with_extension("json.tmp");
-    fs::write(&tmp, json::to_string(state)?)?;
-    fs::rename(&tmp, state_path())?;
+    write_json(&state_path(), state)
+}
+
+pub(super) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json::to_string(value)?)?;
+    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -121,9 +125,7 @@ pub(super) fn remove_state() {
     let _ = fs::remove_file(state_path());
 }
 
-pub(super) struct LockGuard(#[allow(dead_code)] File);
-
-pub(super) async fn acquire_lock() -> Result<LockGuard> {
+pub(super) async fn acquire_lock() -> Result<File> {
     let file = task::spawn_blocking(|| -> io::Result<File> {
         let dir = stack_dir();
         fs::create_dir_all(&dir)?;
@@ -137,5 +139,5 @@ pub(super) async fn acquire_lock() -> Result<LockGuard> {
     })
     .await
     .context("lock task panicked")??;
-    Ok(LockGuard(file))
+    Ok(file)
 }

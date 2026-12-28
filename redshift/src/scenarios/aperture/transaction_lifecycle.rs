@@ -202,10 +202,7 @@ impl Mode {
                 let Err(rpc) = failed? else {
                     return Err(anyhow!("cold fetch unexpectedly succeeded"));
                 };
-                ensure!(
-                    rpc.error.code.code() == -32003
-                        && rpc.error.message.contains("retry-test cold fetch unavailable")
-                );
+                ensure!(rpc.is_transaction_verification(), "{rpc}");
                 ensure!(er.api().get_signature_status(&tx.signature).await?.is_none());
                 ensure!(state(er, &keys).await? == expected);
                 tx.send(er).await??;

@@ -105,10 +105,6 @@ impl<S: SubscriptionState> Router<S> {
         }
     }
 
-    pub(super) fn register(&mut self, request: u64, key: S::Key) {
-        self.requests.insert(request, Request::Subscribe(key));
-    }
-
     pub(super) fn dispatch(
         &mut self,
         frame: Frame<'_>,
@@ -201,19 +197,31 @@ impl<S: SubscriptionState + 'static> Connection<S> {
         })
     }
 
+    async fn send(
+        &self,
+        method: RpcRequest,
+        params: &impl Serialize,
+        request: Request<S::Key>,
+    ) -> Result<()> {
+        let mut sink = self.sink.lock().await;
+        let id = self.next_id.replace(self.next_id.get() + 1);
+        // Register before sending: the reader may see an acknowledgment as soon as send yields.
+        self.router.borrow_mut().requests.insert(id, request);
+        if let Err(error) = socket::send(&mut *sink, id, method, params).await {
+            self.router.borrow_mut().requests.remove(&id);
+            return Err(error);
+        }
+        self.last_sent.set(id);
+        Ok(())
+    }
+
     pub(super) async fn subscribe(
         &self,
         topic: Topic,
         params: &impl Serialize,
         key: S::Key,
     ) -> Result<()> {
-        let id = self.next_id.replace(self.next_id.get() + 1);
-        // Register before sending: the reader may see an acknowledgment as soon as send yields.
-        self.router.borrow_mut().register(id, key);
-        let mut sink = self.sink.lock().await;
-        socket::send(&mut *sink, id, topic.subscribe(), params).await?;
-        self.last_sent.set(id);
-        Ok(())
+        self.send(topic.subscribe(), params, Request::Subscribe(key)).await
     }
 
     pub(super) async fn subscribe_and_wait(
@@ -327,12 +335,7 @@ impl<S: SubscriptionState + 'static> Connection<S> {
             return Ok(());
         };
         self.router.borrow_mut().subscriptions.remove(&subscription);
-        let id = self.next_id.replace(self.next_id.get() + 1);
-        let mut sink = self.sink.lock().await;
-        self.router.borrow_mut().requests.insert(id, Request::Unsubscribe);
-        socket::send(&mut *sink, id, topic.unsubscribe(), &(subscription,)).await?;
-        self.last_sent.set(id);
-        Ok(())
+        self.send(topic.unsubscribe(), &(subscription,), Request::Unsubscribe).await
     }
 
     pub(super) fn stop(&self) {

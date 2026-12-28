@@ -36,7 +36,7 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 fn check_readonly(error: &SendError) -> Result<()> {
     let readonly = match error {
         SendError::Rejected(error) => {
-            error.error.code.code() == -32003
+            error.is_transaction_verification()
                 && [
                     "InvalidWritableAccount",
                     "ExternalAccountDataModified",

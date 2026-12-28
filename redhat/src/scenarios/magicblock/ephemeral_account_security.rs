@@ -1536,7 +1536,7 @@ impl EphemeralAccountSecurity {
             .context("non-delegated payer spent funds")?;
         let readonly = match &error {
             SendError::Rejected(error) => {
-                error.error.code.code() == -32003
+                error.is_transaction_verification()
                     && (error.error.message.contains("InvalidAccountForFee")
                         || error.error.message.contains("Immutable"))
             }

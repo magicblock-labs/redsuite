@@ -27,7 +27,7 @@ use tokio::time;
 fn check_lockout(error: &SendError) -> Result<()> {
     let locked = match error {
         SendError::Rejected(error) => {
-            error.error.code.code() == -32003
+            error.is_transaction_verification()
                 && [
                     "InvalidWritableAccount",
                     "ExternalAccountDataModified",

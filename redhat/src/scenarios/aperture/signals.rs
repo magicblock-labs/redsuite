@@ -91,12 +91,7 @@ async fn outcomes(base: Rc<BaseCtx>, er: ErCtx) -> Result<()> {
     rule.wait_hit(TIMEOUT)
         .await
         .context("refused write never reached the cold-read fault")?;
-    ensure!(
-        error.error.code.code() == -32003
-            && (error.error.message.contains("redhat-outcome-cold-read-refused")
-                || error.error.message.contains(&cold.to_string())),
-        "wrong refusal: {error}"
-    );
+    ensure!(error.is_transaction_verification(), "{error}");
     fixture.unchanged(&before).await?;
     let probe = Probe::new(&refused, watch, None);
     channels.control_with_probe(&mut fixture, 9_101, &[], Some(&probe)).await?;

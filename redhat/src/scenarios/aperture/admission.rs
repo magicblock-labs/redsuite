@@ -6,6 +6,7 @@ use anyhow::{ensure, Context};
 use hash::Hash;
 use message::{Message, VersionedMessage};
 use redsuite_core::{
+    api::RpcError,
     netfault::Selector,
     programs::REDSHIFT,
     random,
@@ -54,6 +55,7 @@ impl Scenario for TransactionAdmission {
             let refused = faults.reject(selector, "hostile account read refused");
             let before = fixture.snapshot(&[]).await?;
             let read = fixture.er.account(&cold).await;
+            ensure!(refused.hits() > 0, "account read never fetched {cold}");
             match read {
                 Ok(account) => {
                     ensure!(
@@ -67,12 +69,7 @@ impl Scenario for TransactionAdmission {
                     );
                 }
                 Err(error) => {
-                    let error = format!("{error:#}");
-                    ensure!(
-                        error.contains("hostile account read refused")
-                            || error.contains(&cold.to_string()),
-                        "{error}"
-                    )
+                    ensure!(error.downcast_ref::<RpcError>().is_some(), "{error:#}");
                 }
             }
             fixture.unchanged(&before).await?;
@@ -85,15 +82,16 @@ impl Scenario for TransactionAdmission {
             )
             .await?;
             let start = fixture.er.api().get_slot().await?;
+            // The preceding account read may already have hit the same rule.
+            let hits_before_send = refused.hits();
             let error = tx
                 .send_config(&fixture.er, skip_preflight)
                 .await?
                 .expect_err("faulted preparation acknowledged");
+            ensure!(error.is_transaction_verification(), "{error}");
             ensure!(
-                error.error.code.code() == -32003
-                    && (error.error.message.contains("hostile account read refused")
-                        || error.error.message.contains(&cold.to_string())),
-                "{error}"
+                refused.hits() > hits_before_send,
+                "transaction never fetched {cold}"
             );
             fixture.not_admitted(&tx.signature, start, None).await?;
             fixture.unchanged(&before).await?;
@@ -175,7 +173,7 @@ impl Scenario for TransactionAdmission {
                 } else {
                     let error = sent?.expect_err("invalid blockhash admitted with preflight");
                     ensure!(
-                        error.error.code.code() == -32003
+                        error.is_transaction_verification()
                             && (error.error.message.contains("BlockhashNotFound")
                                 || error.error.message.contains("Blockhash not found")),
                         "{error}"
@@ -230,7 +228,7 @@ impl Scenario for TransactionAdmission {
             } else {
                 let error = sent.expect_err("deliberate execution failure succeeded");
                 ensure!(
-                    error.error.code.code() == -32003
+                    error.is_transaction_verification()
                         && (error.error.message.contains("Custom(7)")
                             || error.error.message.contains("custom program error: 0x7")),
                     "{error}"

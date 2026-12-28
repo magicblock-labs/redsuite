@@ -138,7 +138,8 @@ impl Scenario for TransactionAuthority {
                     .await?
                     .expect_err("private wire accepted an attacker signature");
                 ensure!(
-                    error.error.code.code() == -32003 && error.error.message.contains("signature"),
+                    error.is_transaction_verification()
+                        && error.error.message.contains("signature"),
                     "{error}"
                 );
                 fixture.not_admitted(&attack.signature, start, None).await?;
@@ -240,10 +241,8 @@ impl Scenario for TransactionAuthority {
                 if skip_preflight {
                     result?;
                 } else {
-                    ensure!(
-                        result.expect_err("privileged instruction succeeded").error.code.code()
-                            == -32003
-                    );
+                    let error = result.expect_err("privileged instruction succeeded");
+                    ensure!(error.is_transaction_verification(), "{error}");
                 }
                 let slot = tx.outcome(&fixture.er).await.with_context(|| label)?;
                 audit(&fixture.er, start, &[(&tx, 1)]).await?;
@@ -292,7 +291,7 @@ impl Scenario for TransactionAuthority {
                 Err(error) => {
                     let message = error.error.message.to_lowercase();
                     ensure!(
-                        error.error.code.code() == -32003
+                        error.is_transaction_verification()
                             && [
                                 "invalidwritableaccount",
                                 "readonlydatamodified",
